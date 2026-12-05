@@ -166,6 +166,30 @@ func (a *oidcAuthenticator) getClaimsAndSetCookie(ctx context.Context, token *oa
 	return authenticationMetadata, nil
 }
 
+// sanitizeOriginalRequestURI returns a value that is safe to use as the
+// target of a post-authentication redirect. Only same-host absolute paths
+// are permitted. Scheme-relative request targets such as
+// "//evil.com/phishing" and absolute URLs such as "https://evil.com/" are
+// normalized to "/" to prevent open redirects after a successful login.
+func sanitizeOriginalRequestURI(originalRequestURI string) string {
+	// Reject anything that does not begin with a single forward slash.
+	// A second character that is '/' or '\' makes the target
+	// scheme-relative: browsers normalize backslashes and resolve
+	// "//evil.com" or "/\evil.com" against the current scheme,
+	// yielding an off-site redirect.
+	if !strings.HasPrefix(originalRequestURI, "/") {
+		return "/"
+	}
+	if len(originalRequestURI) > 1 && (originalRequestURI[1] == '/' || originalRequestURI[1] == '\\') {
+		return "/"
+	}
+	u, err := url.Parse(originalRequestURI)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return "/"
+	}
+	return originalRequestURI
+}
+
 func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request) (*auth.AuthenticationMetadata, error) {
 	ctx := context.WithValue(r.Context(), oauth2.HTTPClient, a.httpClient)
 	if r.URL.Path == a.redirectURLPath {
@@ -207,7 +231,7 @@ func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request)
 		if _, err := a.getClaimsAndSetCookie(ctx, token, time.Minute, w); err != nil {
 			return nil, err
 		}
-		http.Redirect(w, r, authenticating.OriginalRequestUri, http.StatusSeeOther)
+		http.Redirect(w, r, sanitizeOriginalRequestURI(authenticating.OriginalRequestUri), http.StatusSeeOther)
 		return nil, nil
 	}
 
@@ -259,7 +283,7 @@ func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request)
 		SessionState: &oidc.CookieValue_Authenticating_{
 			Authenticating: &oidc.CookieValue_Authenticating{
 				StateVerifier:      stateVerifier[:],
-				OriginalRequestUri: r.URL.RequestURI(),
+				OriginalRequestUri: sanitizeOriginalRequestURI(r.URL.RequestURI()),
 				CodeVerifier:       codeVerifier[:],
 			},
 		},
