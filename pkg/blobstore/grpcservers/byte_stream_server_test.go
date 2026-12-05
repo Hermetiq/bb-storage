@@ -198,6 +198,122 @@ func TestByteStreamServer(t *testing.T) {
 		require.Less(t, len(compressedData), len(originalData))
 	})
 
+	t.Run("ReadZSTDCompressionWithOffset", func(t *testing.T) {
+		// Read a compressed blob with a non-zero ReadOffset. Per
+		// the Remote Execution API, ReadOffset on a
+		// compressed-blobs read is an offset in the decompressed
+		// data, so the server must skip the first N decompressed
+		// bytes before compressing the remainder.
+		originalData := []byte("This is a test message that should be compressed with ZSTD")
+		blobAccess.EXPECT().Get(
+			gomock.Any(),
+			digest.MustNewDigest("", remoteexecution.DigestFunction_SHA256, "8b2c3f8a9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f61", 58),
+		).Return(buffer.NewValidatedBufferFromByteSlice(originalData))
+
+		readOffset := int64(17)
+		req, err := client.Read(ctx, &bytestream.ReadRequest{
+			ResourceName: "compressed-blobs/zstd/8b2c3f8a9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f61/58",
+			ReadOffset:   readOffset,
+		})
+		require.NoError(t, err)
+
+		var compressedData []byte
+		for {
+			response, err := req.Recv()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			compressedData = append(compressedData, response.Data...)
+		}
+
+		decoder, err := zstd.NewReader(nil)
+		require.NoError(t, err)
+		defer decoder.Close()
+
+		decompressedData, err := decoder.DecodeAll(compressedData, nil)
+		require.NoError(t, err)
+		require.Equal(t, originalData[readOffset:], decompressedData)
+	})
+
+	t.Run("ReadZSTDCompressionOffsetBeyondEnd", func(t *testing.T) {
+		// A ReadOffset beyond the end of the blob must be rejected
+		// for compressed reads as well, mirroring IDENTITY behavior.
+		// This guards against the ZSTD branch silently dropping the
+		// offset validation that ToChunkReader performs.
+		blobAccess.EXPECT().Get(
+			gomock.Any(),
+			digest.MustNewDigest("ubuntu1804", remoteexecution.DigestFunction_MD5, "ad3c8ac9eef32188da352082244b3598", 13),
+		).Return(buffer.NewValidatedBufferFromByteSlice([]byte("short message")))
+
+		req, err := client.Read(ctx, &bytestream.ReadRequest{
+			ResourceName: "ubuntu1804/compressed-blobs/zstd/ad3c8ac9eef32188da352082244b3598/13",
+			ReadOffset:   100,
+		})
+		require.NoError(t, err)
+		_, err = req.Recv()
+		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Buffer is 13 bytes in size, while a read at offset 100 was requested"), err)
+	})
+
+	t.Run("ReadZSTDCompressionResumedMultipleTimes", func(t *testing.T) {
+		// Simulate a client that interrupts and resumes a compressed
+		// blob download multiple times. Each resumed Read request
+		// must return a fresh ZSTD frame that decodes to the suffix
+		// of the decompressed data starting at ReadOffset.
+		originalData := make([]byte, 100000)
+		for i := range originalData {
+			originalData[i] = byte(i % 256)
+		}
+
+		blobAccess.EXPECT().Get(
+			gomock.Any(),
+			digest.MustNewDigest("", remoteexecution.DigestFunction_SHA256, "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2", 100000),
+		).DoAndReturn(func(ctx context.Context, d digest.Digest) buffer.Buffer {
+			return buffer.NewValidatedBufferFromByteSlice(originalData)
+		}).Times(4)
+
+		decoder, err := zstd.NewReader(nil)
+		require.NoError(t, err)
+		defer decoder.Close()
+
+		var reassembled []byte
+		offsets := []int64{0, 25000, 50000, 75000}
+		for _, offset := range offsets {
+			req, err := client.Read(ctx, &bytestream.ReadRequest{
+				ResourceName: "compressed-blobs/zstd/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2/100000",
+				ReadOffset:   offset,
+			})
+			require.NoError(t, err)
+
+			var compressedData []byte
+			for {
+				response, recvErr := req.Recv()
+				if recvErr == io.EOF {
+					break
+				}
+				require.NoError(t, recvErr)
+				compressedData = append(compressedData, response.Data...)
+			}
+
+			piece, err := decoder.DecodeAll(compressedData, nil)
+			require.NoError(t, err)
+			// Every resumed read returns a complete ZSTD frame
+			// decoding to the remainder starting at the offset.
+			require.Equal(t, originalData[offset:], piece)
+
+			// Reassemble a full-size blob by taking only the
+			// segment belonging to this read, mirroring a client
+			// that tracks how many decompressed bytes it has
+			// already persisted.
+			segment := piece
+			if int64(len(segment)) > 25000 {
+				segment = segment[:25000]
+			}
+			reassembled = append(reassembled, segment...)
+		}
+		require.Equal(t, originalData, reassembled)
+	})
+
 	t.Run("ReadUnsupportedCompression", func(t *testing.T) {
 		// Test reading with unsupported compression type.
 		req, err := client.Read(ctx, &bytestream.ReadRequest{

@@ -65,7 +65,22 @@ func (s *byteStreamServer) Read(in *bytestream.ReadRequest, out bytestream.ByteS
 			return status.Errorf(codes.Internal, "Failed to create zstd writer: %v", err)
 		}
 		defer zstdWriter.Close()
-		return b.IntoWriter(zstdWriter)
+
+		r := b.ToChunkReader(in.ReadOffset, s.readChunkSize)
+		defer r.Close()
+
+		for {
+			readBuf, readErr := r.Read()
+			if readErr == io.EOF {
+				return nil
+			}
+			if readErr != nil {
+				return readErr
+			}
+			if _, err := zstdWriter.Write(readBuf); err != nil {
+				return err
+			}
+		}
 	default:
 		return status.Errorf(codes.Unimplemented, "This service does not support downloading compression type: %s", compressor)
 	}
