@@ -105,6 +105,7 @@ go_test(
         "metadata_forwarding_and_reusing_interceptor_test.go",
         "peer_credentials_authenticator_test.go",
         "proto_trace_attributes_extractor_test.go",
+        "proxy_dialer_test.go",
         "request_headers_authenticator_test.go",
         "request_metadata_tracing_interceptor_test.go",
     ] + select({
@@ -125,8 +126,8 @@ go_test(
         ],
         "//conditions:default": [],
     }),
+    embed = [":grpc"],
     deps = [
-        ":grpc",
         "//internal/mock",
         "//pkg/auth",
         "//pkg/clock",
