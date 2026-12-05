@@ -90,6 +90,7 @@ func doHTTPConnectHandshake(ctx context.Context, conn net.Conn, backendAddr stri
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: backendAddr},
+		Header: http.Header{},
 	}
 	if t := proxyURL.User; t != nil {
 		u := t.Username()
