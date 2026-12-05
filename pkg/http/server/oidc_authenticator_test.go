@@ -555,6 +555,286 @@ func TestOIDCAuthenticator(t *testing.T) {
 			_, err = authenticator.Authenticate(r, w)
 			testutil.RequireEqualStatus(t, status.Error(codes.Unavailable, "Failed to obtain token: Connection reset by peer"), err)
 		})
+
+		t.Run("SchemeRelativeRequestWithoutCookie", func(t *testing.T) {
+			// A request target that starts with a double slash
+			// (e.g. "//evil.com/phishing") is a scheme-relative
+			// URL that browsers resolve against the current scheme.
+			// Storing it verbatim as OriginalRequestUri would
+			// permit a post-authentication open redirect after a
+			// successful login. The authenticator must normalize
+			// such targets to a safe same-host path ("/").
+			stateVerifier := []byte{0x75, 0xe6, 0x5d, 0xc1, 0x2c, 0x0e, 0x35, 0x16, 0x8a, 0xbd, 0xc7, 0xc7, 0x39, 0xa4, 0xd0, 0xe0}
+			expectRead(randomNumberGenerator, stateVerifier)
+			codeVerifier := []byte{0x7e, 0x74, 0x20, 0x0c, 0x5f, 0x49, 0x3c, 0xa9, 0xa6, 0xc4, 0x4c, 0xb3, 0xb8, 0x8e, 0xb3, 0x64, 0xf4, 0xeb, 0xf6, 0x2e, 0x38, 0xee, 0x48, 0x26, 0x5f, 0xf1, 0xba, 0x9a, 0xfd, 0xaf, 0x4a, 0x90}
+			expectRead(randomNumberGenerator, codeVerifier)
+			nonce := []byte{0x5b, 0xd1, 0x9b, 0x39}
+			expectRead(randomNumberGenerator, nonce)
+			cookieAEAD.EXPECT().Seal(
+				gomock.Any(),
+				nonce,
+				protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticating_{
+						Authenticating: &oidc.CookieValue_Authenticating{
+							StateVerifier:      stateVerifier,
+							OriginalRequestUri: "/",
+							CodeVerifier:       codeVerifier,
+						},
+					},
+				}),
+				nil,
+			).DoAndReturn(func(dst, nonce, plaintext, additionalData []byte) []byte {
+				return append(dst, 0x22, 0xa2, 0x42, 0xab, 0xbd, 0x9f, 0xf5, 0x12)
+			})
+
+			w := httptest.NewRecorder()
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://myserver.com//evil.com/phishing", nil)
+			require.NoError(t, err)
+			metadata, err := authenticator.Authenticate(w, r)
+			require.NoError(t, err)
+			require.Nil(t, metadata)
+
+			require.Equal(t, http.StatusSeeOther, w.Code)
+			require.Equal(t, http.Header{
+				"Content-Type": []string{"text/html; charset=utf-8"},
+				"Location":     []string{"https://login.com/authorize?client_id=MyClientID&code_challenge=ya15shOa2KSrjk6mdtC4_bsdTT9FqvT1Om78-bkACOk&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmyserver.com%2Fcallback&response_type=code&scope=openid+email&state=deZdwSwONRaKvcfHOaTQ4A"},
+				"Set-Cookie":   []string{"CookieName=W9GbOSKiQqu9n_US; Path=/; HttpOnly; Secure; SameSite=Lax"},
+			}, w.HeaderMap)
+		})
+
+		t.Run("CallbackRequestSuccessful", func(t *testing.T) {
+			// After a successful authorization code exchange, the
+			// user must be redirected back to the originally
+			// requested page. This locks in the happy-path
+			// post-login redirect Location, which no existing
+			// test asserted, and serves as a regression guard
+			// against over-sanitization of benign paths.
+			cookieAEAD.EXPECT().Open(
+				gomock.Any(),
+				[]byte{0x82, 0xf9, 0x85, 0xf9},
+				[]byte{0xe8, 0xa7, 0x6f, 0x31, 0x58, 0x7e, 0xf0, 0x47},
+				nil,
+			).DoAndReturn(func(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+				return append(dst, protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticating_{
+						Authenticating: &oidc.CookieValue_Authenticating{
+							StateVerifier: []byte{
+								0x7a, 0xbe, 0x5c, 0x8c, 0xe4, 0xdf, 0x0e, 0xb4,
+								0x09, 0xd9, 0x23, 0xe4, 0x79, 0x9a, 0x45, 0x7d,
+							},
+							OriginalRequestUri: "/index.html?foo=bar&baz=qux",
+							CodeVerifier: []byte{
+								0x66, 0x6e, 0x00, 0x77, 0x0d, 0x74, 0x6c, 0x98,
+								0x76, 0x67, 0x59, 0x1e, 0xa5, 0x9f, 0x32, 0xdc,
+								0xa5, 0xb8, 0x7d, 0xc8, 0x5e, 0xc2, 0xb6, 0x53,
+								0xde, 0x4c, 0x34, 0x3a, 0x88, 0xbc, 0x87, 0xef,
+							},
+						},
+					},
+				})...), nil
+			})
+
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/token", r.URL.String())
+				r.ParseForm()
+				require.Equal(t, url.Values{
+					"client_id":     []string{"MyClientID"},
+					"client_secret": []string{"MyClientSecret"},
+					"code":          []string{"MyCode"},
+					"code_verifier": []string{"Zm4Adw10bJh2Z1kepZ8y3KW4fchewrZT3kw0Ooi8h-8"},
+					"grant_type":    []string{"authorization_code"},
+					"redirect_uri":  []string{"https://myserver.com/callback"},
+				}, r.Form)
+				return &http.Response{
+					Status:     "200 OK",
+					StatusCode: 200,
+					Body: io.NopCloser(bytes.NewBufferString(`{
+						"access_token": "AccessToken2",
+						"expires_in": 3600,
+						"refresh_token": "RefreshToken2",
+						"token_type": "Bearer"
+					}`)),
+				}, nil
+			})
+			clock.EXPECT().Now().Return(time.Unix(1693147213, 0)).Times(2)
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/userinfo", r.URL.String())
+				require.Equal(t, http.Header{
+					"Authorization": []string{"Bearer AccessToken2"},
+				}, r.Header)
+				return &http.Response{
+					Status:     "200 OK",
+					StatusCode: 200,
+					Body: io.NopCloser(bytes.NewBufferString(`{
+						"email": "john@myserver.com",
+						"name": "John Doe"
+					}`)),
+				}, nil
+			})
+			nonce := []byte{0xcf, 0xcc, 0x43, 0xbd}
+			expectRead(randomNumberGenerator, nonce)
+			expectedAuthenticationMetadata := &auth.AuthenticationMetadata{
+				Public: structpb.NewStructValue(&structpb.Struct{
+					Fields: map[string]*structpb.Value{
+						"email": structpb.NewStringValue("john@myserver.com"),
+						"name":  structpb.NewStringValue("John Doe"),
+					},
+				}),
+			}
+			cookieAEAD.EXPECT().Seal(
+				gomock.Any(),
+				nonce,
+				protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticated_{
+						Authenticated: &oidc.CookieValue_Authenticated{
+							AuthenticationMetadata: expectedAuthenticationMetadata,
+							Expiration:             &timestamppb.Timestamp{Seconds: 1693150813},
+							RefreshToken:           "RefreshToken2",
+							DefaultExpiration:      &durationpb.Duration{Seconds: 60},
+						},
+					},
+				}),
+				nil,
+			).DoAndReturn(func(dst, nonce, plaintext, additionalData []byte) []byte {
+				return append(dst, 0xf4, 0xf3, 0xe9, 0xd7, 0x19, 0x29, 0x23, 0x83)
+			})
+
+			w := httptest.NewRecorder()
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://myserver.com/callback?code=MyCode&state=er5cjOTfDrQJ2SPkeZpFfQ", nil)
+			r.AddCookie(&http.Cookie{
+				Name:  "CookieName",
+				Value: "gvmF-einbzFYfvBH",
+			})
+			require.NoError(t, err)
+			metadata, err := authenticator.Authenticate(w, r)
+			require.NoError(t, err)
+			require.Nil(t, metadata)
+
+			require.Equal(t, http.StatusSeeOther, w.Code)
+			require.Equal(t, http.Header{
+				"Content-Type": []string{"text/html; charset=utf-8"},
+				"Location":     []string{"/index.html?foo=bar&baz=qux"},
+				"Set-Cookie":   []string{"CookieName=z8xDvfTz6dcZKSOD; Path=/; HttpOnly; Secure; SameSite=Lax"},
+			}, w.HeaderMap)
+		})
+
+		t.Run("CallbackRequestSuccessfulSchemeRelativeOriginalRequestUri", func(t *testing.T) {
+			// Defense-in-depth: even if the persisted
+			// OriginalRequestUri is a scheme-relative target such
+			// as "//evil.com/phishing" (e.g. set by an older,
+			// vulnerable version of this code, or any future
+			// regression that bypasses storage-time validation),
+			// the post-login redirect must still point at a
+			// same-host path. The result must be "/" and never
+			// "//evil.com/phishing".
+			cookieAEAD.EXPECT().Open(
+				gomock.Any(),
+				[]byte{0x82, 0xf9, 0x85, 0xf9},
+				[]byte{0xe8, 0xa7, 0x6f, 0x31, 0x58, 0x7e, 0xf0, 0x47},
+				nil,
+			).DoAndReturn(func(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+				return append(dst, protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticating_{
+						Authenticating: &oidc.CookieValue_Authenticating{
+							StateVerifier: []byte{
+								0x7a, 0xbe, 0x5c, 0x8c, 0xe4, 0xdf, 0x0e, 0xb4,
+								0x09, 0xd9, 0x23, 0xe4, 0x79, 0x9a, 0x45, 0x7d,
+							},
+							OriginalRequestUri: "//evil.com/phishing",
+							CodeVerifier: []byte{
+								0x66, 0x6e, 0x00, 0x77, 0x0d, 0x74, 0x6c, 0x98,
+								0x76, 0x67, 0x59, 0x1e, 0xa5, 0x9f, 0x32, 0xdc,
+								0xa5, 0xb8, 0x7d, 0xc8, 0x5e, 0xc2, 0xb6, 0x53,
+								0xde, 0x4c, 0x34, 0x3a, 0x88, 0xbc, 0x87, 0xef,
+							},
+						},
+					},
+				})...), nil
+			})
+
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/token", r.URL.String())
+				r.ParseForm()
+				require.Equal(t, url.Values{
+					"client_id":     []string{"MyClientID"},
+					"client_secret": []string{"MyClientSecret"},
+					"code":          []string{"MyCode"},
+					"code_verifier": []string{"Zm4Adw10bJh2Z1kepZ8y3KW4fchewrZT3kw0Ooi8h-8"},
+					"grant_type":    []string{"authorization_code"},
+					"redirect_uri":  []string{"https://myserver.com/callback"},
+				}, r.Form)
+				return &http.Response{
+					Status:     "200 OK",
+					StatusCode: 200,
+					Body: io.NopCloser(bytes.NewBufferString(`{
+						"access_token": "AccessToken2",
+						"expires_in": 3600,
+						"refresh_token": "RefreshToken2",
+						"token_type": "Bearer"
+					}`)),
+				}, nil
+			})
+			clock.EXPECT().Now().Return(time.Unix(1693147213, 0)).Times(2)
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/userinfo", r.URL.String())
+				require.Equal(t, http.Header{
+					"Authorization": []string{"Bearer AccessToken2"},
+				}, r.Header)
+				return &http.Response{
+					Status:     "200 OK",
+					StatusCode: 200,
+					Body: io.NopCloser(bytes.NewBufferString(`{
+						"email": "john@myserver.com",
+						"name": "John Doe"
+					}`)),
+				}, nil
+			})
+			nonce := []byte{0xcf, 0xcc, 0x43, 0xbd}
+			expectRead(randomNumberGenerator, nonce)
+			expectedAuthenticationMetadata := &auth.AuthenticationMetadata{
+				Public: structpb.NewStructValue(&structpb.Struct{
+					Fields: map[string]*structpb.Value{
+						"email": structpb.NewStringValue("john@myserver.com"),
+						"name":  structpb.NewStringValue("John Doe"),
+					},
+				}),
+			}
+			cookieAEAD.EXPECT().Seal(
+				gomock.Any(),
+				nonce,
+				protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticated_{
+						Authenticated: &oidc.CookieValue_Authenticated{
+							AuthenticationMetadata: expectedAuthenticationMetadata,
+							Expiration:             &timestamppb.Timestamp{Seconds: 1693150813},
+							RefreshToken:           "RefreshToken2",
+							DefaultExpiration:      &durationpb.Duration{Seconds: 60},
+						},
+					},
+				}),
+				nil,
+			).DoAndReturn(func(dst, nonce, plaintext, additionalData []byte) []byte {
+				return append(dst, 0xf4, 0xf3, 0xe9, 0xd7, 0x19, 0x29, 0x23, 0x83)
+			})
+
+			w := httptest.NewRecorder()
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://myserver.com/callback?code=MyCode&state=er5cjOTfDrQJ2SPkeZpFfQ", nil)
+			r.AddCookie(&http.Cookie{
+				Name:  "CookieName",
+				Value: "gvmF-einbzFYfvBH",
+			})
+			require.NoError(t, err)
+			metadata, err := authenticator.Authenticate(w, r)
+			require.NoError(t, err)
+			require.Nil(t, metadata)
+
+			require.Equal(t, http.StatusSeeOther, w.Code)
+			require.Equal(t, http.Header{
+				"Content-Type": []string{"text/html; charset=utf-8"},
+				"Location":     []string{"/"},
+				"Set-Cookie":   []string{"CookieName=z8xDvfTz6dcZKSOD; Path=/; HttpOnly; Secure; SameSite=Lax"},
+			}, w.HeaderMap)
+		})
 	})
 
 	t.Run("IDToken", func(t *testing.T) {
