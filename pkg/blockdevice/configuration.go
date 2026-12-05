@@ -2,6 +2,7 @@ package blockdevice
 
 import (
 	pb "github.com/buildbarn/bb-storage/pkg/proto/configuration/blockdevice"
+	"github.com/buildbarn/bb-storage/pkg/util"
 
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
@@ -26,8 +27,11 @@ func NewBlockDeviceFromConfiguration(configuration *pb.Configuration, mayZeroIni
 			return nil, 0, 0, err
 		}
 	case *pb.Configuration_File:
-		var err error
-		blockDevice, sectorSizeBytes, sectorCount, err = NewBlockDeviceFromFile(source.File.Path, int(source.File.SizeBytes), mayZeroInitialize)
+		sizeBytes, err := intFromInt64Size(source.File.SizeBytes)
+		if err != nil {
+			return nil, 0, 0, util.StatusWrapf(err, "Failed to use size for block device file %#v", source.File.Path)
+		}
+		blockDevice, sectorSizeBytes, sectorCount, err = NewBlockDeviceFromFile(source.File.Path, sizeBytes, mayZeroInitialize)
 		if err != nil {
 			return nil, 0, 0, err
 		}
