@@ -79,12 +79,33 @@ func (bd *memoryMappedBlockDevice) ReadAt(p []byte, off int64) (n int, err error
 	return n, err
 }
 
-func (bd *memoryMappedBlockDevice) WriteAt(p []byte, off int64) (int, error) {
+func (bd *memoryMappedBlockDevice) WriteAt(p []byte, off int64) (n int, err error) {
 	// Unlike the unix implementation, we directly copy the data into the
 	// memory-mapped region. Performance testing on Windows shows that this
 	// is significantly faster than writing via the file handle,
 	// particularly when there are multiple parallel writes.
-	return copy(bd.data[off:], p), nil
+
+	// Behave like the unix implementation and ReadAt above.
+	if off < 0 {
+		return 0, syscall.EINVAL
+	}
+	if off > int64(len(bd.data)) {
+		return 0, io.EOF
+	}
+
+	// Install a page fault handler, so that I/O errors against the
+	// memory map (e.g., due to disk failure or a full disk while
+	// materializing sparse regions) don't cause us to crash.
+	old := debug.SetPanicOnFault(true)
+	defer func() {
+		debug.SetPanicOnFault(old)
+		if r := recover(); r != nil {
+			err = status.Error(codes.Internal, "Page fault occurred while writing to memory map")
+		}
+	}()
+
+	n = copy(bd.data[off:], p)
+	return n, err
 }
 
 func (bd *memoryMappedBlockDevice) Sync() error {
