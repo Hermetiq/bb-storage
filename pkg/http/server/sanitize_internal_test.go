@@ -19,6 +19,10 @@ func TestSanitizeOriginalRequestURI(t *testing.T) {
 		{"TripleSlash", "///evil.com", "/"},
 		{"SchemeRelativeRoot", "//evil.com", "/"},
 		{"SchemeRelativeTrailingSlash", "//evil.com/", "/"},
+		// Backslash in the second position: browsers normalize it
+		// to a slash, so "/\evil.com" resolves as scheme-relative.
+		{"BackslashSecondPosition", "/\\evil.com/phishing", "/"},
+		{"BackslashSecondPositionRoot", "/\\evil.com", "/"},
 
 		// Absolute URLs (explicit scheme): off-site redirects.
 		{"AbsoluteHTTPS", "https://evil.com/", "/"},
@@ -65,6 +69,8 @@ func TestSanitizeOriginalRequestURI_NoOffsiteRedirect(t *testing.T) {
 		"//evil.com:8080/x",
 		"///evil.com",
 		"//evil.com",
+		"/\\evil.com/phishing",
+		"/\\evil.com",
 		"https://evil.com/",
 		"http://evil.com/x",
 		"https://evil.com/x?a=b",

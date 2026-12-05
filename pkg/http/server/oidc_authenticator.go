@@ -172,7 +172,15 @@ func (a *oidcAuthenticator) getClaimsAndSetCookie(ctx context.Context, token *oa
 // "//evil.com/phishing" and absolute URLs such as "https://evil.com/" are
 // normalized to "/" to prevent open redirects after a successful login.
 func sanitizeOriginalRequestURI(originalRequestURI string) string {
-	if !strings.HasPrefix(originalRequestURI, "/") || strings.HasPrefix(originalRequestURI, "//") {
+	// Reject anything that does not begin with a single forward slash.
+	// A second character that is '/' or '\' makes the target
+	// scheme-relative: browsers normalize backslashes and resolve
+	// "//evil.com" or "/\evil.com" against the current scheme,
+	// yielding an off-site redirect.
+	if !strings.HasPrefix(originalRequestURI, "/") {
+		return "/"
+	}
+	if len(originalRequestURI) > 1 && (originalRequestURI[1] == '/' || originalRequestURI[1] == '\\') {
 		return "/"
 	}
 	u, err := url.Parse(originalRequestURI)
