@@ -39,6 +39,7 @@ go_test(
     name = "jwt_test",
     srcs = [
         "authorization_header_parser_test.go",
+        "configuration_test.go",
         "ecdsa_sha_signature_generator_test.go",
         "ecdsa_sha_signature_validator_test.go",
         "ed25519_signature_generator_test.go",
@@ -52,6 +53,7 @@ go_test(
         "//internal/mock",
         "//pkg/eviction",
         "//pkg/jmespath",
+        "//pkg/proto/configuration/jwt",
         "//pkg/random",
         "//pkg/testutil",
         "@com_github_stretchr_testify//require",
