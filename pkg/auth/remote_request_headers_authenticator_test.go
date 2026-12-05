@@ -411,4 +411,41 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 		<-done1b
 		<-done1c
 	})
+
+	t.Run("MultiHeaderCacheKeyStable", func(t *testing.T) {
+		client := mock.NewMockClientConnInterface(ctrl)
+		clock := mock.NewMockClock(ctrl)
+
+		clock.EXPECT().Now().Return(time.Unix(1000, 0)).AnyTimes()
+
+		// A request with two or more header entries exercises the
+		// non-deterministic serialization of the protobuf map field
+		// RequestMetadata. Without deterministic marshaling, every call
+		// would compute a different cache key, defeating both caching and
+		// request deduplication.
+		client.EXPECT().Invoke(
+			ctx, "/buildbarn.auth.Authentication/Authenticate", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(remoteService).Times(1)
+
+		authenticator := auth.NewRemoteRequestHeadersAuthenticator(
+			client,
+			structpb.NewStringValue("auth-scope"),
+			clock,
+			eviction.NewLRUSet[auth.RemoteRequestHeadersAuthenticatorCacheKey](),
+			100,
+		)
+
+		headers := map[string][]string{
+			"Authorization":   {"allow"},
+			"X-Custom":        {"extra"},
+			"X-Forwarded-For": {"1.2.3.4"},
+		}
+		for i := 0; i < 100; i++ {
+			authMetadata, err := authenticator.Authenticate(ctx, headers)
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{
+				"public": "You're totally who you say you are: allow",
+			}, authMetadata.GetRaw())
+		}
+	})
 }
