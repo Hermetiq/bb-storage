@@ -1,4 +1,4 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "configuration",
@@ -54,5 +54,22 @@ go_library(
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
         "@org_golang_x_sync//semaphore",
+    ],
+)
+
+go_test(
+    name = "configuration_test",
+    srcs = ["ac_blob_access_creator_test.go"],
+    deps = [
+        ":configuration",
+        "//pkg/blobstore",
+        "//pkg/digest",
+        "//pkg/proto/configuration/blobstore",
+        "//pkg/testutil",
+        "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//types/known/durationpb",
+        "@org_golang_google_protobuf//types/known/timestamppb",
     ],
 )
