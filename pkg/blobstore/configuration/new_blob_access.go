@@ -200,6 +200,12 @@ func (nc *simpleNestedBlobAccessCreator) newNestedBlobAccessBare(configuration *
 		if !backend.Local.HierarchicalInstanceNames {
 			digestKeyFormat = creator.GetBaseDigestKeyFormat()
 		}
+		if backend.Local.KeyLocationMapMaximumGetAttempts < 1 {
+			return BlobAccessInfo{}, "", status.Error(codes.InvalidArgument, "Maximum get attempts must be positive")
+		}
+		if backend.Local.KeyLocationMapMaximumPutAttempts < 1 {
+			return BlobAccessInfo{}, "", status.Error(codes.InvalidArgument, "Maximum put attempts must be positive")
+		}
 		persistent := backend.Local.Persistent
 
 		// Create the backing store for blocks of data.
