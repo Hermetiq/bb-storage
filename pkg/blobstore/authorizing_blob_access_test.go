@@ -87,6 +87,22 @@ func TestAuthorizingBlobAccess(t *testing.T) {
 		testutil.RequireEqualStatus(t, status.Error(codes.PermissionDenied, "Authorization: You shall not pass"), err)
 	})
 
+	t.Run("Put-DeniedDiscardsBuffer", func(t *testing.T) {
+		// On the authorization-failure path Put() must honor the
+		// buffer.Buffer ownership contract by discarding the buffer
+		// before returning. For a stream-backed buffer this means
+		// the underlying reader must be closed; a missing Discard()
+		// would leak the reader.
+		putAuthorizer.EXPECT().Authorize(ctx, beepSlice).Return([]error{status.Error(codes.PermissionDenied, "You shall not pass")})
+
+		reader := mock.NewMockReadCloser(ctrl)
+		reader.EXPECT().Close()
+		leakyBuf := buffer.NewCASBufferFromReader(d, reader, buffer.BackendProvided(buffer.Irreparable(d)))
+
+		err := ba.Put(ctx, d, leakyBuf)
+		testutil.RequireEqualStatus(t, status.Error(codes.PermissionDenied, "Authorization: You shall not pass"), err)
+	})
+
 	t.Run("FindMissing-Allowed", func(t *testing.T) {
 		findMissingAuthorizer.EXPECT().Authorize(ctx, gomock.InAnyOrder(beepBopBipSlice)).Return([]error{nil, nil})
 		baseBlobAccess.EXPECT().FindMissing(ctx, digests).Return(d2.ToSingletonSet(), nil)
