@@ -78,6 +78,9 @@ func (bac *acBlobAccessCreator) NewCustomBlobAccess(terminationGroup program.Gro
 		if err := maximumValidityJitter.CheckValid(); err != nil {
 			return BlobAccessInfo{}, "", util.StatusWrapWithCode(err, codes.InvalidArgument, "Invalid maximum validity jitter")
 		}
+		if maximumValidityJitter.AsDuration() <= 0 {
+			return BlobAccessInfo{}, "", status.Error(codes.InvalidArgument, "Maximum validity jitter must be positive")
+		}
 		return BlobAccessInfo{
 			BlobAccess: blobstore.NewActionResultExpiringBlobAccess(
 				base.BlobAccess,

@@ -49,7 +49,10 @@ func (ba *actionResultExpiringBlobAccess) checkWorkerCompletedTimestamp(t time.T
 		return status.Errorf(codes.NotFound, "Action result has worker completed timestamp %s, which is below the minimum of %s", t.Format(time.RFC3339), ba.minimumTimestamp.Format(time.RFC3339))
 	}
 	// Pick an expiration time that includes jitter.
-	expirationTime := t.Add(ba.minimumValidity).Add(time.Duration(uint64(t.Unix()) * 0x936a0d2a41e8c779 % ba.maximumValidityJitter))
+	expirationTime := t.Add(ba.minimumValidity)
+	if ba.maximumValidityJitter > 0 {
+		expirationTime = expirationTime.Add(time.Duration(uint64(t.Unix()) * 0x936a0d2a41e8c779 % ba.maximumValidityJitter))
+	}
 	if ba.clock.Now().After(expirationTime) {
 		return status.Errorf(codes.NotFound, "Action result with worker completed timestamp %s expired at %s", t.Format(time.RFC3339), expirationTime.Format(time.RFC3339))
 	}
