@@ -38,6 +38,9 @@ func main() {
 		if err := util.UnmarshalConfigurationFromFile(os.Args[1], &configuration); err != nil {
 			return util.StatusWrapf(err, "Failed to read configuration from %s", os.Args[1])
 		}
+		if configuration.TraversalConcurrency <= 0 {
+			return status.Errorf(codes.InvalidArgument, "traversal_concurrency must be > 0, got %d", configuration.TraversalConcurrency)
+		}
 
 		grpcClientFactory := grpc.NewBaseClientFactory(grpc.BaseClientDialer, nil, nil, nil)
 
