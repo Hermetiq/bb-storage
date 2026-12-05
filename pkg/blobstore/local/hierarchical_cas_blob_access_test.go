@@ -158,6 +158,30 @@ func TestHierarchicalCASBlobAccessGet(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte("Hello"), data)
 	})
+
+	t.Run("RefreshPutFailure", func(t *testing.T) {
+		// Refreshing needs to take place, but a failure to
+		// allocate space occurs. The buffer returned by the
+		// getter must be discarded, so that any resources
+		// associated with it (e.g., a reader) are released.
+		keyLocationMap.EXPECT().Get(lookupKey1).Return(location1, nil)
+		getter1 := mock.NewMockLocationBlobGetter(ctrl)
+		locationBlobMap.EXPECT().Get(location1).Return(getter1.Call, true)
+		keyLocationMap.EXPECT().Get(lookupKey1).Return(location1, nil)
+		getter2 := mock.NewMockLocationBlobGetter(ctrl)
+		locationBlobMap.EXPECT().Get(location1).Return(getter2.Call, true)
+		keyLocationMap.EXPECT().Get(canonicalKey).
+			Return(local.Location{}, status.Error(codes.NotFound, "Object not found"))
+		reader := mock.NewMockReadCloser(ctrl)
+		getter2.EXPECT().Call(helloDigest).
+			Return(buffer.NewCASBufferFromReader(helloDigest, reader, buffer.UserProvided))
+		locationBlobMap.EXPECT().Put(int64(5)).
+			Return(nil, status.Error(codes.Internal, "Disk on fire"))
+		reader.EXPECT().Close()
+
+		_, err := blobAccess.Get(ctx, helloDigest).ToByteSlice(10)
+		testutil.RequireEqualStatus(t, status.Error(codes.Internal, "Failed to refresh blob: Disk on fire"), err)
+	})
 }
 
 func TestHierarchicalCASBlobAccessPut(t *testing.T) {
