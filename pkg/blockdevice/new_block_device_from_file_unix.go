@@ -37,11 +37,17 @@ func NewBlockDeviceFromFile(path string, minimumSizeBytes int, zeroInitialize bo
 	sectorCount := int64((uint64(minimumSizeBytes) + uint64(stat.Blksize) - 1) / uint64(stat.Blksize))
 	sizeBytes := int64(sectorSizeBytes) * sectorCount
 
+	mappedSize, err := intFromInt64Size(sizeBytes)
+	if err != nil {
+		unix.Close(fd)
+		return nil, 0, 0, util.StatusWrapf(err, "Failed to memory map file %#v", path)
+	}
+
 	if err := unix.Ftruncate(fd, sizeBytes); err != nil {
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to truncate file %#v to %d bytes", path, sizeBytes)
 	}
 
-	bd, err := newMemoryMappedBlockDevice(fd, int(sizeBytes))
+	bd, err := newMemoryMappedBlockDevice(fd, mappedSize)
 	if err != nil {
 		unix.Close(fd)
 		return nil, 0, 0, err
