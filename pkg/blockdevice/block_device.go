@@ -37,21 +37,26 @@ type BlockDevice interface {
 
 var _ BlockDevice = (*os.File)(nil)
 
-// intFromInt64Size converts a size in bytes, provided as an int64, into a
-// native int. It returns an error if the size is negative or exceeds the
-// largest positive value that can be represented as an int on the
-// current platform.
-//
-// On 64-bit platforms this never rejects realistic sizes. On 32-bit
-// platforms (e.g., linux/386, linux/arm) int is 32 bits wide, meaning
-// sizes of 2 GiB or more cannot be represented as a positive int. A
-// plain int(sizeBytes) conversion would silently truncate such sizes,
-// causing the memory mapping to cover only a fraction of the underlying
-// device/file, while the full geometry is reported to callers. Validating
-// the size here makes the conversion provably lossless.
+// A mapping's byte length must fit in a Go slice on this architecture.
 func intFromInt64Size(sizeBytes int64) (int, error) {
 	if sizeBytes < 0 || sizeBytes > int64(math.MaxInt) {
-		return 0, status.Errorf(codes.FailedPrecondition, "Size of %d bytes cannot be memory mapped on this platform, as it cannot be represented as a native integer", sizeBytes)
+		return 0, status.Errorf(codes.FailedPrecondition, "Size of %d bytes cannot be memory mapped on this platform", sizeBytes)
 	}
 	return int(sizeBytes), nil
+}
+
+// Round the file size up to whole sectors without overflowing the mapping length.
+func roundedFileSize(minimumSizeBytes, sectorSizeBytes int) (int, error) {
+	if minimumSizeBytes < 0 {
+		return 0, status.Errorf(codes.FailedPrecondition, "Negative block device size: %d bytes", minimumSizeBytes)
+	}
+	remainder := minimumSizeBytes % sectorSizeBytes
+	if remainder == 0 {
+		return minimumSizeBytes, nil
+	}
+	padding := sectorSizeBytes - remainder
+	if minimumSizeBytes > math.MaxInt-padding {
+		return 0, status.Errorf(codes.FailedPrecondition, "Size of %d bytes rounded to %d-byte sectors cannot be memory mapped on this platform", minimumSizeBytes, sectorSizeBytes)
+	}
+	return minimumSizeBytes + padding, nil
 }

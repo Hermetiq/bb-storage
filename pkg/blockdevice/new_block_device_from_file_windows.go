@@ -34,16 +34,12 @@ func NewBlockDeviceFromFile(path string, minimumSizeBytes int, zeroInitialize bo
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to convert path %#v to UTF-16", path)
 	}
 
-	var createmode uint32 = windows.OPEN_ALWAYS
-	if zeroInitialize {
-		createmode = windows.CREATE_ALWAYS
-	}
 	handle, err := windows.CreateFile(
 		pathPtr,
 		windows.GENERIC_READ|windows.GENERIC_WRITE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 		nil,
-		createmode,
+		windows.OPEN_ALWAYS,
 		windows.FILE_ATTRIBUTE_NORMAL,
 		0)
 	if err != nil {
@@ -85,9 +81,11 @@ func createBlockDevice(path string, minimumSizeBytes int, zeroInitialize bool, h
 
 	sectorSizeBytes := int(bytesPerSector)
 
-	// Calculate the number of sectors needed.
-	sectorCount := int64((uint64(minimumSizeBytes) + uint64(sectorSizeBytes) - 1) / uint64(sectorSizeBytes))
-	sizeBytes := int64(sectorSizeBytes) * sectorCount
+	mappedSize, err := roundedFileSize(minimumSizeBytes, sectorSizeBytes)
+	if err != nil {
+		return nil, 0, 0, util.StatusWrapf(err, "Failed to memory map file %#v", path)
+	}
+	sizeBytes := int64(mappedSize)
 
 	// Determine if we need to make the file sparse.
 	// If we want to zero initialise the file, then we always make the
@@ -126,11 +124,11 @@ func createBlockDevice(path string, minimumSizeBytes int, zeroInitialize bool, h
 		}
 	}
 
-	bd, err := newMemoryMappedBlockDevice(handle, int(sizeBytes))
+	bd, err := newMemoryMappedBlockDevice(handle, mappedSize)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	return bd, sectorSizeBytes, sectorCount, nil
+	return bd, sectorSizeBytes, int64(mappedSize / sectorSizeBytes), nil
 }
 
 func makeSparseFile(handle windows.Handle, sizeBytes int64) error {

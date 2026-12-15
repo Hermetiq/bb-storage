@@ -17,11 +17,7 @@ import (
 // environments where spare disks (or the privileges needed to access
 // those) aren't readily available.
 func NewBlockDeviceFromFile(path string, minimumSizeBytes int, zeroInitialize bool) (BlockDevice, int, int64, error) {
-	flags := unix.O_CREAT | unix.O_RDWR
-	if zeroInitialize {
-		flags |= unix.O_TRUNC
-	}
-	fd, err := unix.Open(path, flags, 0o666)
+	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR, 0o666)
 	if err != nil {
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to open file %#v", path)
 	}
@@ -31,20 +27,25 @@ func NewBlockDeviceFromFile(path string, minimumSizeBytes int, zeroInitialize bo
 	// desired amount of space.
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
+		unix.Close(fd)
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to obtain size of file %#v", path)
 	}
 	sectorSizeBytes := int(stat.Blksize)
-	sectorCount := int64((uint64(minimumSizeBytes) + uint64(stat.Blksize) - 1) / uint64(stat.Blksize))
-	sizeBytes := int64(sectorSizeBytes) * sectorCount
-
-	mappedSize, err := intFromInt64Size(sizeBytes)
+	mappedSize, err := roundedFileSize(minimumSizeBytes, sectorSizeBytes)
 	if err != nil {
 		unix.Close(fd)
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to memory map file %#v", path)
 	}
 
-	if err := unix.Ftruncate(fd, sizeBytes); err != nil {
-		return nil, 0, 0, util.StatusWrapf(err, "Failed to truncate file %#v to %d bytes", path, sizeBytes)
+	if zeroInitialize {
+		if err := unix.Ftruncate(fd, 0); err != nil {
+			unix.Close(fd)
+			return nil, 0, 0, util.StatusWrapf(err, "Failed to clear file %#v", path)
+		}
+	}
+	if err := unix.Ftruncate(fd, int64(mappedSize)); err != nil {
+		unix.Close(fd)
+		return nil, 0, 0, util.StatusWrapf(err, "Failed to truncate file %#v to %d bytes", path, mappedSize)
 	}
 
 	bd, err := newMemoryMappedBlockDevice(fd, mappedSize)
@@ -52,5 +53,5 @@ func NewBlockDeviceFromFile(path string, minimumSizeBytes int, zeroInitialize bo
 		unix.Close(fd)
 		return nil, 0, 0, err
 	}
-	return bd, sectorSizeBytes, sectorCount, nil
+	return bd, sectorSizeBytes, int64(mappedSize / sectorSizeBytes), nil
 }

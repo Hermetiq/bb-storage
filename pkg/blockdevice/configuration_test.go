@@ -1,6 +1,8 @@
 package blockdevice_test
 
 import (
+	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -99,4 +101,15 @@ func TestNewBlockDeviceFromConfigurationFileTooLargeForPlatform(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Contains(t, status.Convert(err).Message(), "cannot be memory mapped")
 	require.True(t, strings.HasPrefix(status.Convert(err).Message(), "Failed to use size for block device file"))
+}
+
+func TestNewBlockDeviceFromFileRoundedSizeOverflow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "blockdevice")
+	require.NoError(t, os.WriteFile(path, []byte("existing data"), 0o600))
+
+	_, _, _, err := blockdevice.NewBlockDeviceFromFile(path, math.MaxInt, true)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "existing data", string(data))
 }
