@@ -48,7 +48,8 @@ func TestRemoteAuthorizerFailure(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.PermissionDenied, "Remote authorization failed: Server offline"),
-			errs[0])
+			errs[0],
+		)
 	})
 
 	t.Run("InvalidVerdict", func(t *testing.T) {
@@ -72,7 +73,8 @@ func TestRemoteAuthorizerFailure(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.PermissionDenied, "Invalid authorize verdict"),
-			errs[0])
+			errs[0],
+		)
 	})
 }
 
@@ -116,7 +118,8 @@ func TestRemoteAuthorizerSuccess(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.PermissionDenied, instanceName),
-			errs[0])
+			errs[0],
+		)
 	}
 
 	t.Run("Success", func(t *testing.T) {
@@ -167,7 +170,8 @@ func TestRemoteAuthorizerSuccess(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.PermissionDenied, "deny-success"),
-			errs[0])
+			errs[0],
+		)
 		require.NoError(t, errs[1])
 	})
 
@@ -300,7 +304,8 @@ func TestRemoteAuthorizerSuccess(t *testing.T) {
 			testutil.RequireEqualStatus(
 				t,
 				status.Error(codes.PermissionDenied, "Invalid authorize verdict"),
-				errs[0])
+				errs[0],
+			)
 		}
 		authRelease["name1"] = make(chan struct{})
 		authRelease["name2"] = make(chan struct{})
@@ -320,7 +325,8 @@ func TestRemoteAuthorizerSuccess(t *testing.T) {
 			testutil.RequireEqualStatus(
 				t,
 				status.Error(codes.Canceled, "context canceled"),
-				errs[0])
+				errs[0],
+			)
 			close(done1c)
 		}()
 		// Nothing done yet.
@@ -398,7 +404,8 @@ func TestRemoteAuthorizerSuccess(t *testing.T) {
 			testutil.RequireEqualStatus(
 				t,
 				status.Error(codes.PermissionDenied, verdict),
-				errs[0])
+				errs[0],
+			)
 		}
 
 		authRelease["token1"] = make(chan struct{})
@@ -437,5 +444,47 @@ func TestRemoteAuthorizerSuccess(t *testing.T) {
 		}
 		<-done1b
 		<-done1c
+	})
+
+	t.Run("MultiFieldAuthenticationMetadataCacheKeyStable", func(t *testing.T) {
+		client := mock.NewMockClientConnInterface(ctrl)
+		clock := mock.NewMockClock(ctrl)
+
+		clock.EXPECT().Now().Return(time.Unix(1000, 0)).AnyTimes()
+
+		// AuthenticationMetadata.Public is a google.protobuf.Value
+		// wrapping a Struct. A Struct with two or more fields contains a
+		// protobuf map (fields), which has non-deterministic serialization
+		// unless deterministic marshaling is used. This test ensures that
+		// identical requests with such metadata always share a cache key.
+		client.EXPECT().Invoke(
+			gomock.Any(), "/buildbarn.auth.Authorizer/Authorize", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(remoteService).Times(1)
+
+		authorizer := auth.NewRemoteAuthorizer(
+			client,
+			structpb.NewStringValue("auth-scope"),
+			clock,
+			eviction.NewLRUSet[auth.RemoteAuthorizerCacheKey](),
+			100,
+		)
+
+		multiFieldAuthCtx := auth.NewContextWithAuthenticationMetadata(
+			ctx,
+			util.Must(auth.NewAuthenticationMetadataFromProto(&auth_pb.AuthenticationMetadata{
+				Public: structpb.NewStructValue(&structpb.Struct{
+					Fields: map[string]*structpb.Value{
+						"field1": structpb.NewStringValue("value1"),
+						"field2": structpb.NewStringValue("value2"),
+						"field3": structpb.NewStringValue("value3"),
+					},
+				}),
+			})),
+		)
+		for i := 0; i < 100; i++ {
+			errs := authorizer.Authorize(multiFieldAuthCtx, []digest.InstanceName{util.Must(digest.NewInstanceName("allow"))})
+			require.Len(t, errs, 1)
+			require.NoError(t, errs[0])
+		}
 	})
 }

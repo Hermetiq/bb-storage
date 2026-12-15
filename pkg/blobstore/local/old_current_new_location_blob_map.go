@@ -5,7 +5,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
 	"github.com/buildbarn/bb-storage/pkg/digest"
 	"github.com/buildbarn/bb-storage/pkg/util"
 	"github.com/prometheus/client_golang/prometheus"
@@ -24,7 +23,8 @@ var (
 			Name:      "old_current_new_location_blob_map_last_removed_old_block_insertion_time_seconds",
 			Help:      "Time at which the last removed block was inserted into the \"old\" queue, which is an indicator for the worst-case blob retention time",
 		},
-		[]string{"storage_type"})
+		[]string{"storage_type"},
+	)
 )
 
 type oldBlockState struct {
@@ -236,15 +236,16 @@ func (lbm *OldCurrentNewLocationBlobMap) increaseTotalBlocksToBeReleased(newValu
 // LocationBlobGetter is returned that can be used to fetch the blob's
 // contents.
 func (lbm *OldCurrentNewLocationBlobMap) Get(location Location) (LocationBlobGetter, bool) {
-	return func(digest digest.Digest) buffer.Buffer {
+	return func(digest digest.Digest) ([]byte, IntegrityErrorCallback, error) {
 		totalBlocksToBeReleased := lbm.totalBlocksReleased + uint64(location.BlockIndex) + 1
-		return lbm.blockList.Get(location.BlockIndex, digest, location.OffsetBytes, location.SizeBytes, func(dataIsValid bool) {
-			if !dataIsValid {
+		data, err := lbm.blockList.Get(location.BlockIndex, digest, location.OffsetBytes, location.SizeBytes)
+		return data,
+			func() {
 				if blocksReleased := lbm.increaseTotalBlocksToBeReleased(totalBlocksToBeReleased); blocksReleased > 0 {
 					lbm.errorLogger.Log(status.Errorf(codes.Internal, "Releasing %d blocks due to a data integrity error", blocksReleased))
 				}
-			}
-		})
+			},
+			err
 	}, location.BlockIndex < len(lbm.oldBlocks)
 }
 
@@ -290,7 +291,8 @@ func (lbm *OldCurrentNewLocationBlobMap) findBlockWithSpace(sizeBytes int64) (in
 			codes.InvalidArgument,
 			"Blob is %d bytes in size, while this backend is only capable of storing blobs of up to %d bytes in size",
 			sizeBytes,
-			lbm.blockSizeBytes)
+			lbm.blockSizeBytes,
+		)
 	}
 
 	// Remove blocks from our bookkeeping in which data corruption
@@ -385,8 +387,8 @@ func (lbm *OldCurrentNewLocationBlobMap) Put(sizeBytes int64) (LocationBlobPutWr
 	// gets converted back to a relative value later on.
 	absoluteBlockIndex := lbm.totalBlocksReleased + uint64(blockIndex)
 	putWriter := lbm.blockList.Put(blockIndex, sizeBytes)
-	return func(b buffer.Buffer) LocationBlobPutFinalizer {
-		putFinalizer := putWriter(b)
+	return func(data []byte) LocationBlobPutFinalizer {
+		putFinalizer := putWriter(data)
 		return func() (Location, error) {
 			offsetBytes, err := putFinalizer()
 			if err != nil {

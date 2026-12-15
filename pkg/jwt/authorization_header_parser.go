@@ -211,16 +211,18 @@ func (a *AuthorizationHeaderParser) ParseAuthorizationHeaders(headers []string) 
 	// Token is not cached. Validate it and cache its expiration time.
 	for _, header := range headersToCheck {
 		response := a.parseSingleAuthorizationHeader(header, now)
-		for len(a.cachedAuthorizationHeaders) >= a.maximumCacheSize {
-			delete(a.cachedAuthorizationHeaders, a.evictionSet.Peek())
-			a.evictionSet.Remove()
+		if a.maximumCacheSize > 0 {
+			for len(a.cachedAuthorizationHeaders) >= a.maximumCacheSize {
+				delete(a.cachedAuthorizationHeaders, a.evictionSet.Peek())
+				a.evictionSet.Remove()
+			}
+			if _, ok := a.cachedAuthorizationHeaders[header]; ok {
+				a.evictionSet.Touch(header)
+			} else {
+				a.evictionSet.Insert(header)
+			}
+			a.cachedAuthorizationHeaders[header] = response
 		}
-		if _, ok := a.cachedAuthorizationHeaders[header]; ok {
-			a.evictionSet.Touch(header)
-		} else {
-			a.evictionSet.Insert(header)
-		}
-		a.cachedAuthorizationHeaders[header] = response
 		if response.isAuthenticated(now) {
 			return response.metadata, true
 		}

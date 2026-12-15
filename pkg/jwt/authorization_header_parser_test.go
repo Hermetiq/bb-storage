@@ -1,6 +1,7 @@
 package jwt_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -24,7 +25,8 @@ func TestAuthorizationHeaderParser(t *testing.T) {
 		jmespath.MustCompile("payload.forbiddenField == null"),
 		jmespath.MustCompile("{\"private\": @.payload}"),
 		1000,
-		eviction.NewLRUSet[string]())
+		eviction.NewLRUSet[string](),
+	)
 
 	exampleKeyID := "MyKeyID"
 
@@ -220,4 +222,47 @@ func TestAuthorizationHeaderParser(t *testing.T) {
 		})
 		require.False(t, ok)
 	})
+}
+
+func TestAuthorizationHeaderParserNonPositiveMaximumCacheSize(t *testing.T) {
+	// Direct constructors can disable caching. A nil eviction set
+	// verifies that processing headers never touches the cache.
+	for _, maximumCacheSize := range []int{0, -1} {
+		t.Run(fmt.Sprint(maximumCacheSize), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			clock := mock.NewMockClock(ctrl)
+			clock.EXPECT().Now().Return(time.Unix(1635747849, 0)).Times(2)
+			parser := jwt.NewAuthorizationHeaderParser(clock, nil, nil, nil, maximumCacheSize, nil)
+			for range 2 {
+				_, ok := parser.ParseAuthorizationHeaders([]string{"Basic credentials"})
+				require.False(t, ok)
+			}
+		})
+	}
+}
+
+func TestAuthorizationHeaderParserEviction(t *testing.T) {
+	// Ensure that a full cache evicts the least recently used entry
+	// without panicking. This exercises Peek() and Remove() on a
+	// non-empty eviction set with a strictly positive cache size,
+	// guarding against regressions in the eviction loop.
+	ctrl := gomock.NewController(t)
+	clock := mock.NewMockClock(ctrl)
+	signatureValidator := mock.NewMockSignatureValidator(ctrl)
+	authenticator := jwt.NewAuthorizationHeaderParser(
+		clock,
+		signatureValidator,
+		jmespath.MustCompile("payload.forbiddenField == null"),
+		jmespath.MustCompile("{\"private\": @.payload}"),
+		2,
+		eviction.NewLRUSet[string]())
+
+	for i, header := range []string{"Bearer garbage1", "Bearer garbage2", "Bearer garbage3"} {
+		var ok bool
+		clock.EXPECT().Now().Return(time.Unix(int64(1635747849+i), 0))
+		require.NotPanics(t, func() {
+			_, ok = authenticator.ParseAuthorizationHeaders([]string{header})
+		})
+		require.False(t, ok)
+	}
 }

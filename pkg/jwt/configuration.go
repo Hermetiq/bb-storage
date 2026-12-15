@@ -28,6 +28,10 @@ import (
 // "Authorization" header parser based on options stored in a
 // configuration file.
 func NewAuthorizationHeaderParserFromConfiguration(config *configuration.AuthorizationHeaderParserConfiguration, group program.Group) (*AuthorizationHeaderParser, error) {
+	if config.MaximumCacheSize <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "maximum_cache_size must be greater than zero")
+	}
+
 	var signatureValidator SignatureValidator
 
 	switch key := config.Jwks.(type) {
@@ -74,7 +78,8 @@ func NewAuthorizationHeaderParserFromConfiguration(config *configuration.Authori
 		claimsValidator,
 		metadataExtractor,
 		int(config.MaximumCacheSize),
-		eviction.NewMetricsSet(evictionSet, "AuthorizationHeaderParser")), nil
+		eviction.NewMetricsSet(evictionSet, "AuthorizationHeaderParser"),
+	), nil
 }
 
 // NewSignatureValidatorFromJSONWebKeySet creates a new

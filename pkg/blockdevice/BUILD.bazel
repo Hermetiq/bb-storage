@@ -58,6 +58,7 @@ go_test(
     ] + select({
         "@rules_go//go/platform:windows": [
             "new_block_device_from_file_windows_test.go",
+            "writeat_windows_test.go",
         ],
         "//conditions:default": [],
     }),

@@ -8,7 +8,6 @@ import (
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/internal/mock"
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
-	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
 	"github.com/buildbarn/bb-storage/pkg/digest"
 	"github.com/buildbarn/bb-storage/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -23,7 +22,7 @@ import (
 func TestActionResultExpiringBlobAccess(t *testing.T) {
 	ctrl, ctx := gomock.WithContext(context.Background(), t)
 
-	baseBlobAccess := mock.NewMockBlobAccess(ctrl)
+	baseBlobAccess := mock.NewMockBlobAccess[*remoteexecution.ActionResult](ctrl)
 	clock := mock.NewMockClock(ctrl)
 	blobAccess := blobstore.NewActionResultExpiringBlobAccess(
 		baseBlobAccess,
@@ -31,7 +30,8 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 		/* maximumMessageSizeBytes = */ 10000,
 		/* minimumTimestamp = */ time.Unix(1641325785, 0),
 		/* minimumValidity = */ 28*24*time.Hour,
-		/* maximumValidityJitter = */ 28*24*time.Hour)
+		/* maximumValidityJitter = */ 28*24*time.Hour,
+	)
 
 	blobDigest := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "09b6c5db18b5e8db9ca5400c5ced1a0f", 123)
 
@@ -39,9 +39,9 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 		// Failures from the backend should be propagated in
 		// literal form.
 		baseBlobAccess.EXPECT().Get(ctx, blobDigest).
-			Return(buffer.NewBufferFromError(status.Error(codes.Unavailable, "Server not reachable")))
+			Return(nil, status.Error(codes.Unavailable, "Server not reachable"))
 
-		_, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
+		_, err := blobAccess.Get(ctx, blobDigest)
 		testutil.RequireEqualStatus(t, status.Error(codes.Unavailable, "Server not reachable"), err)
 	})
 
@@ -52,9 +52,9 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 			StderrRaw: []byte("Internal compiler error!"),
 			ExitCode:  1,
 		}
-		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(buffer.NewProtoBufferFromProto(desiredActionResult, buffer.UserProvided))
+		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(desiredActionResult, nil)
 
-		actualActionResult, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
+		actualActionResult, err := blobAccess.Get(ctx, blobDigest)
 		require.NoError(t, err)
 		testutil.RequireEqualProto(t, desiredActionResult, actualActionResult)
 	})
@@ -65,9 +65,9 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 			ExitCode:          1,
 			ExecutionMetadata: &remoteexecution.ExecutedActionMetadata{},
 		}
-		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(buffer.NewProtoBufferFromProto(desiredActionResult, buffer.UserProvided))
+		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(desiredActionResult, nil)
 
-		actualActionResult, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
+		actualActionResult, err := blobAccess.Get(ctx, blobDigest)
 		require.NoError(t, err)
 		testutil.RequireEqualProto(t, desiredActionResult, actualActionResult)
 	})
@@ -83,9 +83,9 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 				WorkerCompletedTimestamp: &timestamppb.Timestamp{Seconds: 1641325784},
 			},
 		}
-		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(buffer.NewProtoBufferFromProto(desiredActionResult, buffer.UserProvided))
+		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(desiredActionResult, nil)
 
-		_, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
+		_, err := blobAccess.Get(ctx, blobDigest)
 		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Action result has worker completed timestamp 2022-01-04T19:49:44Z, which is below the minimum of 2022-01-04T19:49:45Z"), err)
 	})
 
@@ -98,10 +98,10 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 				WorkerCompletedTimestamp: &timestamppb.Timestamp{Seconds: 1641325786},
 			},
 		}
-		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(buffer.NewProtoBufferFromProto(desiredActionResult, buffer.UserProvided))
+		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(desiredActionResult, nil)
 		clock.EXPECT().Now().Return(time.Unix(1644187855, 0))
 
-		actualActionResult, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
+		actualActionResult, err := blobAccess.Get(ctx, blobDigest)
 		require.NoError(t, err)
 		testutil.RequireEqualProto(t, desiredActionResult, actualActionResult)
 	})
@@ -115,57 +115,35 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 				WorkerCompletedTimestamp: &timestamppb.Timestamp{Seconds: 1641325786},
 			},
 		}
-		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(buffer.NewProtoBufferFromProto(desiredActionResult, buffer.UserProvided))
+		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(desiredActionResult, nil)
 		clock.EXPECT().Now().Return(time.Unix(1644187856, 0))
 
-		_, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
+		_, err := blobAccess.Get(ctx, blobDigest)
 		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Action result with worker completed timestamp 2022-01-04T19:49:46Z expired at 2022-02-06T22:50:55Z"), err)
 	})
 }
 
 func TestActionResultExpiringBlobAccessZeroJitter(t *testing.T) {
 	ctrl, ctx := gomock.WithContext(context.Background(), t)
-
-	baseBlobAccess := mock.NewMockBlobAccess(ctrl)
+	base := mock.NewMockBlobAccess[*remoteexecution.ActionResult](ctrl)
 	clock := mock.NewMockClock(ctrl)
-	blobAccess := blobstore.NewActionResultExpiringBlobAccess(
-		baseBlobAccess,
-		clock,
-		/* maximumMessageSizeBytes = */ 10000,
-		/* minimumTimestamp = */ time.Unix(1641325785, 0),
-		/* minimumValidity = */ 28*24*time.Hour,
-		/* maximumValidityJitter = */ 0)
+	completed := time.Date(2022, time.January, 4, 19, 49, 46, 0, time.UTC)
+	const validity = 28 * 24 * time.Hour
+	blobAccess := blobstore.NewActionResultExpiringBlobAccess(base, clock, 10000, completed, validity, 0)
+	d := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "09b6c5db18b5e8db9ca5400c5ced1a0f", 123)
+	result := &remoteexecution.ActionResult{
+		ExecutionMetadata: &remoteexecution.ExecutedActionMetadata{
+			WorkerCompletedTimestamp: timestamppb.New(completed),
+		},
+	}
+	base.EXPECT().Get(ctx, d).Return(result, nil).Times(2)
 
-	blobDigest := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "09b6c5db18b5e8db9ca5400c5ced1a0f", 123)
+	clock.EXPECT().Now().Return(completed.Add(validity))
+	actual, err := blobAccess.Get(ctx, d)
+	require.NoError(t, err)
+	testutil.RequireEqualProto(t, result, actual)
 
-	t.Run("StillValidNoJitter", func(t *testing.T) {
-		desiredActionResult := &remoteexecution.ActionResult{
-			StderrRaw: []byte("Internal compiler error!"),
-			ExitCode:  1,
-			ExecutionMetadata: &remoteexecution.ExecutedActionMetadata{
-				WorkerCompletedTimestamp: &timestamppb.Timestamp{Seconds: 1641325786},
-			},
-		}
-		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(buffer.NewProtoBufferFromProto(desiredActionResult, buffer.UserProvided))
-		clock.EXPECT().Now().Return(time.Unix(1643744986, 0))
-
-		actualActionResult, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
-		require.NoError(t, err)
-		testutil.RequireEqualProto(t, desiredActionResult, actualActionResult)
-	})
-
-	t.Run("ExpiredNoJitter", func(t *testing.T) {
-		desiredActionResult := &remoteexecution.ActionResult{
-			StderrRaw: []byte("Internal compiler error!"),
-			ExitCode:  1,
-			ExecutionMetadata: &remoteexecution.ExecutedActionMetadata{
-				WorkerCompletedTimestamp: &timestamppb.Timestamp{Seconds: 1641325786},
-			},
-		}
-		baseBlobAccess.EXPECT().Get(ctx, blobDigest).Return(buffer.NewProtoBufferFromProto(desiredActionResult, buffer.UserProvided))
-		clock.EXPECT().Now().Return(time.Unix(1643744987, 0))
-
-		_, err := blobAccess.Get(ctx, blobDigest).ToProto(&remoteexecution.ActionResult{}, 10000)
-		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Action result with worker completed timestamp 2022-01-04T19:49:46Z expired at 2022-02-01T19:49:46Z"), err)
-	})
+	clock.EXPECT().Now().Return(completed.Add(validity + time.Nanosecond))
+	_, err = blobAccess.Get(ctx, d)
+	testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Action result with worker completed timestamp 2022-01-04T19:49:46Z expired at 2022-02-01T19:49:46Z"), err)
 }

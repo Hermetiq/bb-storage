@@ -3,22 +3,49 @@ package blobstore
 import (
 	"context"
 
-	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
-	"github.com/buildbarn/bb-storage/pkg/blobstore/slicing"
+	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/digest"
 )
 
-// BlobAccess is an abstraction for a data store that can be used to
-// hold an Action Cache (AC), Content Addressable Storage (CAS), or any
-// other data store that uses keys in the form of digests.
-type BlobAccess interface {
-	capabilities.Provider
+// capabilitiesProvider is a copy of the capabilities.Provider interface
+// which must be written inline for go mockgen to function in source
+// mode.
+type capabilitiesProvider interface {
+	GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error)
+}
 
-	Get(ctx context.Context, digest digest.Digest) buffer.Buffer
-	GetFromComposite(ctx context.Context, parentDigest, childDigest digest.Digest, slicer slicing.BlobSlicer) buffer.Buffer
-	Put(ctx context.Context, digest digest.Digest, b buffer.Buffer) error
+var (
+	_ capabilitiesProvider  = capabilities.Provider(nil)
+	_ capabilities.Provider = capabilitiesProvider(nil)
+)
+
+// BlobAccess is an abstraction for a data store that can be used to
+// hold an Action Cache (AC), Chunk Storage (CS), or any other data
+// store that uses keys in the form of digests.
+type BlobAccess[T any] interface {
+	capabilitiesProvider
+
+	Get(ctx context.Context, digest digest.Digest) (T, error)
+	Put(ctx context.Context, digest digest.Digest, value T) error
 	FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error)
+	// Prefetch signals to the underlying blob access to prefetch data
+	// to any faster storage medium it may have. This is useful to warm
+	// local caches without actually needing the data.
+	//
+	// Returns an error if there is an error prefetching any of the
+	// digests.
+	Prefetch(ctx context.Context, digests digest.Set) error
+}
+
+// NonPrefetchingBlobAccess is an empty struct that allows us to write a
+// default trivial implementation of Prefetch() for BlobAccess
+// implementations which have no need of prefetching.
+type NonPrefetchingBlobAccess struct{}
+
+// Prefetch is a no-op for NonPrefetchingBlobAccess.
+func (NonPrefetchingBlobAccess) Prefetch(ctx context.Context, digests digest.Set) error {
+	return nil
 }
 
 // RecommendedFindMissingDigestsCount corresponds to the maximum number
