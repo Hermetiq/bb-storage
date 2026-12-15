@@ -576,32 +576,32 @@
                "env": {
                   "GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}"
                },
-               "if": "matrix.host.upload",
+               "if": "matrix.host.upload && github.repository_owner == 'buildbarn'",
                "name": "Install Docker credentials",
                "run": "echo \"${GITHUB_TOKEN}\" | docker login ghcr.io -u $ --password-stdin"
             },
             {
-               "if": "matrix.host.upload",
+               "if": "matrix.host.upload && github.repository_owner == 'buildbarn'",
                "name": "Clean Bazel cache from previous steps",
                "run": "bazel clean"
             },
             {
-               "if": "matrix.host.upload",
+               "if": "matrix.host.upload && github.repository_owner == 'buildbarn'",
                "name": "Push container bb_copy:bb_copy",
                "run": "bazel run --stamp --config=sign //cmd/bb_copy:bb_copy_container_push"
             },
             {
-               "if": "matrix.host.upload",
+               "if": "matrix.host.upload && github.repository_owner == 'buildbarn'",
                "name": "Push container bb_storage:bb_storage",
                "run": "bazel run --stamp --config=sign //cmd/bb_storage:bb_storage_container_push"
             },
             {
-               "if": "matrix.host.upload",
+               "if": "matrix.host.upload && github.repository_owner == 'buildbarn'",
                "name": "Push container partition_ephemeral_disks:partition_ephemeral_disks",
                "run": "bazel run --stamp --config=sign //cmd/partition_ephemeral_disks:partition_ephemeral_disks_container_push"
             },
             {
-               "if": "matrix.host.upload",
+               "if": "matrix.host.upload && github.repository_owner == 'buildbarn'",
                "name": "Push container sync_jwks_to_configmap:sync_jwks_to_configmap",
                "run": "bazel run --stamp --config=sign //cmd/sync_jwks_to_configmap:sync_jwks_to_configmap_container_push"
             }
@@ -655,6 +655,7 @@
          ]
       },
       "publish": {
+         "if": "github.repository_owner == 'buildbarn'",
          "name": "publish",
          "needs": [
             "build_and_test"

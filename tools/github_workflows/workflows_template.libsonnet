@@ -39,6 +39,10 @@
     },
   ],
 
+  // Forks can't push to Buildbarn's container registry, and shouldn't
+  // create releases for every commit on their main branch.
+  local isBuildbarn = "github.repository_owner == 'buildbarn'",
+
   local getJobs(binaries, containers, setupSteps, extraSteps, doUpload, enableCgo) = {
     build_and_test: {
       strategy: {
@@ -134,18 +138,18 @@
               env: {
                 GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}',
               },
-              'if': 'matrix.host.upload',
+              'if': 'matrix.host.upload && ' + isBuildbarn,
             },
             {
               name: 'Clean Bazel cache from previous steps',
               run: 'bazel clean',
-              'if': 'matrix.host.upload',
+              'if': 'matrix.host.upload && ' + isBuildbarn,
             },
           ] + [
             {
               name: 'Push container %s' % container,
               run: 'bazel run --stamp --config=sign //cmd/%s_container_push' % container,
-              'if': 'matrix.host.upload',
+              'if': 'matrix.host.upload && ' + isBuildbarn,
             }
             for container in containers
           ]
@@ -156,6 +160,7 @@
     [if doUpload then 'publish']: {
       'runs-on': 'ubuntu-latest',
       name: 'publish',
+      'if': isBuildbarn,
       needs: ['build_and_test'],
       permissions: {
         attestations: 'write',
