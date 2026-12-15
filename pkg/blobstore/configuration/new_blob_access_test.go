@@ -1,6 +1,7 @@
 package configuration_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
@@ -106,6 +107,19 @@ func TestNewBlobAccessFromConfiguration_LocalKeyLocationMapAttemptLimits(t *test
 		testutil.RequireEqualStatus(t,
 			status.Error(codes.InvalidArgument, "Maximum put attempts must be positive"),
 			err)
+	})
+
+	t.Run("PutAttemptsExceedsCounter", func(t *testing.T) {
+		config := &pb.BlobAccessConfiguration{
+			Backend: &pb.BlobAccessConfiguration_Local{
+				Local: &pb.LocalBlobAccessConfiguration{
+					KeyLocationMapMaximumGetAttempts: 16,
+					KeyLocationMapMaximumPutAttempts: math.MaxInt64,
+				},
+			},
+		}
+		_, err := configuration.NewBlobAccessFromConfiguration(noopGroup{}, config, creator)
+		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Maximum put attempts exceeds the supported range"), err)
 	})
 
 	t.Run("BothValid", func(t *testing.T) {

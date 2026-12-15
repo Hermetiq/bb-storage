@@ -3,6 +3,7 @@ package configuration
 import (
 	"archive/zip"
 	"context"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -205,6 +206,11 @@ func (nc *simpleNestedBlobAccessCreator) newNestedBlobAccessBare(configuration *
 		}
 		if backend.Local.KeyLocationMapMaximumPutAttempts < 1 {
 			return BlobAccessInfo{}, "", status.Error(codes.InvalidArgument, "Maximum put attempts must be positive")
+		}
+		// The one-based probe counter must also represent the value
+		// immediately after the last permitted attempt.
+		if backend.Local.KeyLocationMapMaximumPutAttempts >= math.MaxInt {
+			return BlobAccessInfo{}, "", status.Error(codes.InvalidArgument, "Maximum put attempts exceeds the supported range")
 		}
 		persistent := backend.Local.Persistent
 
