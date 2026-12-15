@@ -43,7 +43,12 @@
   // create releases for every commit on their main branch.
   local isBuildbarn = "github.repository_owner == 'buildbarn'",
 
-  local getJobs(binaries, containers, setupSteps, extraSteps, doUpload, enableCgo) = {
+  // Platforms on which a runner builds natively, and runs the tests.
+  local nativePlatforms = ['linux_amd64', 'windows_amd64'],
+
+  // crossPlatforms lists the platforms to build that no runner builds
+  // natively. null cross-compiles all platforms, including Windows.
+  local getJobs(binaries, containers, setupSteps, extraSteps, doUpload, enableCgo, crossPlatforms=null) = {
     build_and_test: {
       strategy: {
         matrix: {
@@ -97,7 +102,11 @@
             std.get(platform, 'testPlatform', platform.name),
             platform.name + if enableCgo then '_cgo' else '',
           ],
-          'if': "matrix.host.cross_compile || matrix.host.platform_name == '%s'" % platform.name,
+          'if': (
+            if crossPlatforms != null && std.member(nativePlatforms, platform.name)
+            then "matrix.host.platform_name == '%s'"
+            else "matrix.host.cross_compile || matrix.host.platform_name == '%s'"
+          ) % platform.name,
         }] + (
           if doUpload
           then std.flattenArrays([
@@ -128,6 +137,7 @@
           else []
         )
         for platform in platforms
+        if crossPlatforms == null || std.member(nativePlatforms + crossPlatforms, platform.name)
       ]) + extraSteps + (
         if doUpload
         then (
@@ -262,7 +272,10 @@
     },
   },
 
-  getWorkflows(binaries, containers, setupSteps=[], extraSteps=[]): {
+  // pullRequestCrossPlatforms limits the platforms that are
+  // cross-compiled for pull requests, to keep them fast. Pushes to the
+  // main branch always build all platforms.
+  getWorkflows(binaries, containers, setupSteps=[], extraSteps=[], pullRequestCrossPlatforms=null): {
     'main.yaml': {
       name: 'main',
       on: { push: { branches: ['main'] } },
@@ -271,7 +284,7 @@
     'pull-requests.yaml': {
       name: 'pull-requests',
       on: { pull_request: { branches: ['main'] } },
-      jobs: getJobs(binaries, containers, setupSteps, extraSteps, false, false),
+      jobs: getJobs(binaries, containers, setupSteps, extraSteps, false, false, pullRequestCrossPlatforms),
     },
   },
 }
