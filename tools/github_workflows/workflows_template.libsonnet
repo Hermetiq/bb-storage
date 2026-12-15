@@ -120,7 +120,7 @@
                   binary,
                   executable,
                 ],
-                'if': 'matrix.host.upload',
+                'if': 'matrix.host.upload && ' + isBuildbarn,
               },
               {
                 name: '%s: upload %s' % [platform.name, binary],
@@ -129,7 +129,7 @@
                   name: '%s.%s' % [binary, platform.name],
                   path: '%s.%s' % [binary, platform.name + platform.extension],
                 },
-                'if': 'matrix.host.upload',
+                'if': 'matrix.host.upload && ' + isBuildbarn,
               },
             ]
             for binary in binaries
@@ -272,19 +272,18 @@
     },
   },
 
-  // pullRequestCrossPlatforms limits the platforms that are
-  // cross-compiled for pull requests, to keep them fast. Pushes to the
-  // main branch always build all platforms.
-  getWorkflows(binaries, containers, setupSteps=[], extraSteps=[], pullRequestCrossPlatforms=null): {
+  // crossPlatforms limits the platforms that are cross-compiled, to keep
+  // CI fast. By default, all platforms are.
+  getWorkflows(binaries, containers, setupSteps=[], extraSteps=[], crossPlatforms=null): {
     'main.yaml': {
       name: 'main',
       on: { push: { branches: ['main'] } },
-      jobs: getJobs(binaries, containers, setupSteps, extraSteps, true, false),
+      jobs: getJobs(binaries, containers, setupSteps, extraSteps, true, false, crossPlatforms),
     },
     'pull-requests.yaml': {
       name: 'pull-requests',
       on: { pull_request: { branches: ['main'] } },
-      jobs: getJobs(binaries, containers, setupSteps, extraSteps, false, false, pullRequestCrossPlatforms),
+      jobs: getJobs(binaries, containers, setupSteps, extraSteps, false, false, crossPlatforms),
     },
   },
 }
