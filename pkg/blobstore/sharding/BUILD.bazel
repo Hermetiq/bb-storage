@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "failure_domain_discovery.go",
         "rendezvous_shard_selector.go",
+        "repair_queue.go",
         "replica_selector.go",
         "replicated_sharding_blob_access.go",
         "shard_selector.go",
@@ -18,6 +19,7 @@ go_library(
         "//pkg/digest",
         "//pkg/program",
         "//pkg/proto/failuredomain",
+        "//pkg/proto/handoff",
         "//pkg/util",
         "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_go_proto",
         "@com_github_prometheus_client_golang//prometheus",
@@ -35,6 +37,7 @@ go_test(
         "rendezvous_shard_selector_test.go",
         "replica_selector_test.go",
         "replicated_sharding_blob_access_test.go",
+        "replicated_sharding_handoff_test.go",
         "sharding_blob_access_test.go",
     ],
     deps = [
@@ -43,6 +46,7 @@ go_test(
         "//pkg/blobstore",
         "//pkg/clock",
         "//pkg/digest",
+        "//pkg/proto/handoff",
         "//pkg/testutil",
         "//pkg/util",
         "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_go_proto",

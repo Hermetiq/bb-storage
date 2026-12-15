@@ -11,6 +11,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/chunk"
 	blobstore_configuration "github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcclients"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcservers"
 	"github.com/buildbarn/bb-storage/pkg/builder"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
@@ -19,10 +20,12 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/failuredomain"
 	"github.com/buildbarn/bb-storage/pkg/global"
 	bb_grpc "github.com/buildbarn/bb-storage/pkg/grpc"
+	"github.com/buildbarn/bb-storage/pkg/handoff"
 	"github.com/buildbarn/bb-storage/pkg/program"
 	"github.com/buildbarn/bb-storage/pkg/proto/configuration/bb_storage"
 	failuredomain_pb "github.com/buildbarn/bb-storage/pkg/proto/failuredomain"
 	"github.com/buildbarn/bb-storage/pkg/proto/fsac"
+	handoff_pb "github.com/buildbarn/bb-storage/pkg/proto/handoff"
 	"github.com/buildbarn/bb-storage/pkg/proto/icas"
 	"github.com/buildbarn/bb-storage/pkg/proto/iscc"
 	"github.com/buildbarn/bb-storage/pkg/util"
@@ -122,6 +125,8 @@ func main() {
 
 		// Action Cache (AC).
 		var actionCache blobstore.BlobAccess[*remoteexecution.ActionResult]
+		var localActionCache blobstore.BlobAccess[*remoteexecution.ActionResult]
+		var actionCachePutAuthorizer auth.Authorizer
 		if configuration.ActionCache != nil {
 			info, authorizedBackend, allAuthorizers, putAuthorizer, err := newNonScannableBlobAccess(
 				dependenciesGroup,
@@ -142,6 +147,8 @@ func main() {
 			)
 			cacheCapabilitiesAuthorizers = append(cacheCapabilitiesAuthorizers, allAuthorizers...)
 			actionCache = authorizedBackend
+			localActionCache = info.BlobAccess
+			actionCachePutAuthorizer = putAuthorizer
 		}
 
 		// Buildbarn extension: Indirect Content Addressable Storage (ICAS).
@@ -225,22 +232,37 @@ func main() {
 			capabilitiesProviders = append(capabilitiesProviders, buildQueue)
 		}
 
-		// Hermetiq fork: report this server's failure domain, and the
-		// domains its peers report, so that clients storing two
-		// copies of every item can place them in different domains.
+		// Hermetiq fork: connect to the other storage servers of
+		// the same sharded storage, to learn their failure domains
+		// and to hand over items they missed.
+		var self string
+		peerClients := map[string]grpc.ClientConnInterface{}
+		if peersConfiguration := configuration.Peers; peersConfiguration != nil {
+			self = peersConfiguration.Self
+			if _, ok := peersConfiguration.Shards[self]; !ok {
+				return status.Errorf(codes.InvalidArgument, "Peers do not contain this server's own shard key %#v", self)
+			}
+			for key, clientConfiguration := range peersConfiguration.Shards {
+				if key == self {
+					continue
+				}
+				client, err := grpcClientFactory.NewClientFromConfiguration(clientConfiguration, dependenciesGroup)
+				if err != nil {
+					return util.StatusWrapf(err, "Failed to create client for peer %#v", key)
+				}
+				peerClients[key] = client
+			}
+		}
+
+		// Report this server's failure domain, and the domains its
+		// peers report, so that clients storing two copies of
+		// every item can place them in different domains.
 		var failureDomainServer failuredomain_pb.FailureDomainServer
 		if configuration.FailureDomain != "" || configuration.Peers != nil {
 			var peerTracker *failuredomain.PeerTracker
-			if peersConfiguration := configuration.Peers; peersConfiguration != nil {
-				peers := map[string]failuredomain_pb.FailureDomainClient{}
-				for key, clientConfiguration := range peersConfiguration.Shards {
-					if key == peersConfiguration.Self {
-						continue
-					}
-					client, err := grpcClientFactory.NewClientFromConfiguration(clientConfiguration, dependenciesGroup)
-					if err != nil {
-						return util.StatusWrapf(err, "Failed to create client for peer %#v", key)
-					}
+			if configuration.Peers != nil {
+				peers := make(map[string]failuredomain_pb.FailureDomainClient, len(peerClients))
+				for key, client := range peerClients {
 					peers[key] = failuredomain_pb.NewFailureDomainClient(client)
 				}
 				peerTracker = failuredomain.NewPeerTracker(peers, clock.SystemClock, failuredomain.CallTimeout)
@@ -249,11 +271,55 @@ func main() {
 			failureDomainServer = failuredomain.NewServer(configuration.FailureDomain, peerTracker)
 		}
 
+		// Hold hints for peers that missed writes, deliver them
+		// once the peers answer, and at shutdown before the final
+		// sync. The hint holder runs alongside the gRPC servers, so
+		// that the final sync waits for its drain.
+		var handoffServer handoff_pb.HandoffServer
+		var readinessChecker *handoff.ReadinessChecker
+		if configuration.Peers != nil {
+			stores := map[handoff_pb.StorageType]handoff.Store{}
+			putAuthorizers := map[handoff_pb.StorageType]auth.Authorizer{}
+			if contentAddressableStorageInfo != nil {
+				chunkTargets := make(map[string]blobstore.BlobAccess[*chunk.Chunk], len(peerClients))
+				chunkMappingTargets := make(map[string]blobstore.BlobAccess[chunk.Mapping], len(peerClients))
+				for key, client := range peerClients {
+					chunkTargets[key] = grpcclients.NewCSBlobAccess(client, false)
+					chunkMappingTargets[key] = grpcclients.NewCMSBlobAccess(client)
+				}
+				stores[handoff_pb.StorageType_CHUNK] = handoff.NewBlobAccessStore(contentAddressableStorageInfo.ChunkStorage, chunkTargets, false)
+				stores[handoff_pb.StorageType_CHUNK_MAPPING] = handoff.NewBlobAccessStore(contentAddressableStorageInfo.ChunkMappingStorage, chunkMappingTargets, false)
+				putAuthorizers[handoff_pb.StorageType_CHUNK] = casPutChunkMappingAuthorizer
+				putAuthorizers[handoff_pb.StorageType_CHUNK_MAPPING] = casPutChunkMappingAuthorizer
+			}
+			if localActionCache != nil {
+				actionResultTargets := make(map[string]blobstore.BlobAccess[*remoteexecution.ActionResult], len(peerClients))
+				for key, client := range peerClients {
+					actionResultTargets[key] = grpcclients.NewACBlobAccess(client, int(configuration.MaximumMessageSizeBytes))
+				}
+				stores[handoff_pb.StorageType_ACTION_RESULT] = handoff.NewBlobAccessStore(localActionCache, actionResultTargets, true)
+				putAuthorizers[handoff_pb.StorageType_ACTION_RESULT] = actionCachePutAuthorizer
+			}
+			peerKeys := make([]string, 0, len(peerClients))
+			handoffClients := make(map[string]handoff_pb.HandoffClient, len(peerClients))
+			for key, client := range peerClients {
+				peerKeys = append(peerKeys, key)
+				handoffClients[key] = handoff_pb.NewHandoffClient(client)
+			}
+			hintHolder := handoff.NewHintHolder(stores, peerKeys, clock.SystemClock, handoff.MaximumHints)
+			siblingsGroup.Go(hintHolder.Run)
+			handoffServer = handoff.NewServer(hintHolder, self, putAuthorizers)
+			readinessChecker = handoff.NewReadinessChecker(self, handoffClients, clock.SystemClock)
+		}
+
 		if err := bb_grpc.NewServersFromConfigurationAndServe(
 			configuration.GrpcServers,
 			func(s grpc.ServiceRegistrar) {
 				if failureDomainServer != nil {
 					failuredomain_pb.RegisterFailureDomainServer(s, failureDomainServer)
+				}
+				if handoffServer != nil {
+					handoff_pb.RegisterHandoffServer(s, handoffServer)
 				}
 				if authorizedChunkStorage != nil {
 					contentAddressableStorageServer := grpcservers.NewContentAddressableStorageServer(
@@ -337,6 +403,13 @@ func main() {
 			grpcClientFactory,
 		); err != nil {
 			return util.StatusWrap(err, "gRPC server failure")
+		}
+
+		// The gRPC servers now serve calls. Report ready only
+		// once peers have handed over what this server missed.
+		if readinessChecker != nil {
+			siblingsGroup.Go(readinessChecker.Run)
+			lifecycleState.SetReadinessCheck(readinessChecker.IsReady)
 		}
 
 		lifecycleState.MarkReadyAndWait(siblingsGroup)

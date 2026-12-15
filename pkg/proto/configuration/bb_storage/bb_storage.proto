@@ -124,14 +124,20 @@ message ApplicationConfiguration {
   // storage. This server asks each of them for its failure domain, and
   // reports what it heard through the FailureDomain service, so that a
   // client that starts while a server is down still learns that
-  // server's domain from its peers. Unset: no peer reports.
+  // server's domain from its peers.
+  //
+  // It also serves the Handoff service: it holds hints for peers that
+  // missed writes and copies the items to them once they answer, and
+  // at shutdown, for at most 15 seconds, before its final sync. Its
+  // /-/ready endpoint reports ready only once it has served for 15
+  // seconds and no peer holds hints for it. Unset: none of this.
   StoragePeersConfiguration peers = 1002;
 }
 
 // Hermetiq fork: the storage servers of one sharded storage.
 message StoragePeersConfiguration {
   // This server's own shard key, as the clients' sharding configuration
-  // names it.
+  // names it. It must be one of the keys of 'shards'.
   string self = 1;
 
   // Every shard of the sharded storage by key, with the gRPC client

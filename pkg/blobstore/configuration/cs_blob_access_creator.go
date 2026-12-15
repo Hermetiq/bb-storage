@@ -22,6 +22,7 @@ import (
 	http_client "github.com/buildbarn/bb-storage/pkg/http/client"
 	"github.com/buildbarn/bb-storage/pkg/program"
 	pb "github.com/buildbarn/bb-storage/pkg/proto/configuration/blobstore"
+	handoff_pb "github.com/buildbarn/bb-storage/pkg/proto/handoff"
 	"github.com/buildbarn/bb-storage/pkg/util"
 
 	"google.golang.org/grpc/codes"
@@ -166,7 +167,10 @@ func (csBlobAccessCreator) WrapTopLevelBlobAccess(blobAccess blobstore.BlobAcces
 // CAS chunks are looked up with FindMissing(), so reading one home is
 // enough: lookups find the other home's gaps.
 func (csBlobAccessCreator) GetReplicationPolicy() sharding.ReplicationPolicy {
-	return sharding.ReplicationPolicy{ReadBothHomes: false}
+	return sharding.ReplicationPolicy{
+		ReadBothHomes:      false,
+		HandoffStorageType: handoff_pb.StorageType_CHUNK,
+	}
 }
 
 // GetGRPCClientFactory implements ReplicationPolicyProvider.

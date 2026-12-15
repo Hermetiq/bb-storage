@@ -97,9 +97,11 @@ func (nc *simpleNestedBlobAccessCreator[T]) newNestedBlobAccessBare(configuratio
 		shards := make([]sharding.Shard, 0, len(backend.Sharding.Shards))
 		keys := make([]string, 0, len(backend.Sharding.Shards))
 		failureDomainConfigurations := make([]*pb.FailureDomainSourceConfiguration, 0, len(backend.Sharding.Shards))
+		shardConfigurations := make([]*pb.ShardingBlobAccessConfiguration_Shard, 0, len(backend.Sharding.Shards))
 		var combinedDigestKeyFormat *digest.KeyFormat
 		for key, shard := range backend.Sharding.Shards {
 			failureDomainConfigurations = append(failureDomainConfigurations, shard.FailureDomain)
+			shardConfigurations = append(shardConfigurations, shard)
 			backend, err := nc.NewNestedBlobAccess(shard.Backend, creator)
 			if err != nil {
 				return BlobAccessInfo[T]{}, "", err
@@ -159,12 +161,48 @@ func (nc *simpleNestedBlobAccessCreator[T]) newNestedBlobAccessBare(configuratio
 			if err != nil {
 				return BlobAccessInfo[T]{}, "", status.Errorf(codes.InvalidArgument, "Could not create rendezvous replica selector: %s", err)
 			}
+
+			// Stores whose items are handed off and repaired
+			// ask the home that stored a degraded write to
+			// hold a hint, and repair gaps that lookups and
+			// reads find, if this process is configured to.
+			policy := policyProvider.GetReplicationPolicy()
+			var hintSenders []sharding.HintSender
+			var repairer sharding.Repairer
+			if policy.IsRepaired() {
+				hintSenders = make([]sharding.HintSender, 0, len(shardConfigurations))
+				for index, shard := range shardConfigurations {
+					hintSender, err := newHintSenderFromConfiguration(shard, policy.HandoffStorageType, policyProvider.GetGRPCClientFactory(), nc.terminationGroup)
+					if err != nil {
+						return BlobAccessInfo[T]{}, "", util.StatusWrapf(err, "Shard %#v", keys[index])
+					}
+					hintSenders = append(hintSenders, hintSender)
+				}
+				if repairConfiguration := replicationConfiguration.Repair; repairConfiguration != nil {
+					if repairConfiguration.MaximumQueueSize == 0 || repairConfiguration.Concurrency == 0 || repairConfiguration.MaximumConcurrencyPerShard == 0 {
+						return BlobAccessInfo[T]{}, "", status.Error(codes.InvalidArgument, "Repair maximum queue size, concurrency and maximum concurrency per shard must be positive")
+					}
+					repairQueue := sharding.NewRepairQueue(
+						backends,
+						policy.ReadBothHomes,
+						clock.SystemClock,
+						int(repairConfiguration.MaximumQueueSize),
+						int(repairConfiguration.MaximumConcurrencyPerShard),
+						creator.GetStorageTypeName(),
+					)
+					nc.terminationGroup.Go(repairQueue.NewRoutine(int(repairConfiguration.Concurrency)))
+					repairer = repairQueue
+				}
+			}
+
 			blobAccess := sharding.NewReplicatedShardingBlobAccess(
 				backends,
 				replicaSelector,
-				policyProvider.GetReplicationPolicy(),
+				policy,
 				clock.SystemClock,
 				backendTimeout.AsDuration(),
+				hintSenders,
+				repairer,
 				creator.GetStorageTypeName(),
 			)
 			discovery := sharding.NewFailureDomainDiscovery(keys, failureDomainSources, replicaSelector, clock.SystemClock, backendTimeout.AsDuration(), creator.GetStorageTypeName())

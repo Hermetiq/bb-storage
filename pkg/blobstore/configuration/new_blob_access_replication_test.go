@@ -2,6 +2,7 @@ package configuration_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
@@ -82,5 +83,38 @@ func TestNewBlobAccessFromConfigurationReplication(t *testing.T) {
 		  }
 		}`, configuration.NewCSBlobAccessCreator(nil, 16<<20))
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+}
+
+const replicatedTwoShardsWithRepair = `{
+  "sharding": {
+    "shards": {
+      "a": {"backend": {"error": {"code": 14, "message": "down"}}, "weight": 1},
+      "b": {"backend": {"error": {"code": 14, "message": "down"}}, "weight": 1}
+    },
+    "replication": {
+      "backendTimeout": "5s",
+      "repair": {"maximumQueueSize": 100000, "concurrency": 16, "maximumConcurrencyPerShard": %s}
+    }
+  }
+}`
+
+func TestNewBlobAccessFromConfigurationRepair(t *testing.T) {
+	t.Run("Accepted", func(t *testing.T) {
+		require.NoError(t, newBlobAccessFromConfiguration(t, fmt.Sprintf(replicatedTwoShardsWithRepair, "4"), configuration.NewCSBlobAccessCreator(nil, 16<<20)))
+		require.NoError(t, newBlobAccessFromConfiguration(t, fmt.Sprintf(replicatedTwoShardsWithRepair, "4"), configuration.NewACBlobAccessCreator(nil, nil, 16<<20)))
+	})
+
+	t.Run("IgnoredForStoresThatAreNotRepaired", func(t *testing.T) {
+		// One replication block is shared by every store, so the
+		// ISCC and FSAC accept it, and don't repair.
+		require.NoError(t, newBlobAccessFromConfiguration(t, fmt.Sprintf(replicatedTwoShardsWithRepair, "4"), configuration.NewISCCBlobAccessCreator(nil, 16<<20)))
+		require.NoError(t, newBlobAccessFromConfiguration(t, fmt.Sprintf(replicatedTwoShardsWithRepair, "4"), configuration.NewFSACBlobAccessCreator(nil, 16<<20)))
+	})
+
+	t.Run("ZeroLimitIsRefused", func(t *testing.T) {
+		err := newBlobAccessFromConfiguration(t, fmt.Sprintf(replicatedTwoShardsWithRepair, "0"), configuration.NewCSBlobAccessCreator(nil, 16<<20))
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Contains(t, status.Convert(err).Message(), "must be positive")
 	})
 }

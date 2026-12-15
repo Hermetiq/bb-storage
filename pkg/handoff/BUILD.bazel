@@ -1,0 +1,56 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "handoff",
+    srcs = [
+        "hint_holder.go",
+        "hint_sender.go",
+        "readiness.go",
+        "server.go",
+        "store.go",
+    ],
+    importpath = "github.com/buildbarn/bb-storage/pkg/handoff",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/auth",
+        "//pkg/blobstore",
+        "//pkg/clock",
+        "//pkg/digest",
+        "//pkg/program",
+        "//pkg/proto/handoff",
+        "//pkg/util",
+        "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_go_proto",
+        "@com_github_prometheus_client_golang//prometheus",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//types/known/emptypb",
+    ],
+)
+
+go_test(
+    name = "handoff_test",
+    srcs = [
+        "hint_holder_test.go",
+        "roll_test.go",
+        "server_test.go",
+    ],
+    deps = [
+        ":handoff",
+        "//pkg/auth",
+        "//pkg/blobstore",
+        "//pkg/blobstore/sharding",
+        "//pkg/clock",
+        "//pkg/digest",
+        "//pkg/proto/handoff",
+        "//pkg/testutil",
+        "//pkg/util",
+        "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_go_proto",
+        "@com_github_prometheus_client_golang//prometheus",
+        "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//types/known/emptypb",
+    ],
+)

@@ -2,8 +2,10 @@ package grpc
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 )
 
 // ClientDialer is a function type that corresponds with the prototype
@@ -15,8 +17,34 @@ import (
 // gRPC client connections.
 type ClientDialer func(ctx context.Context, target string, opts ...grpc.DialOption) (grpc.ClientConnInterface, error)
 
+// MaximumReconnectBackoff is the longest a client waits before trying
+// to connect to a server again after a connection attempt failed.
+//
+// Hermetiq fork: gRPC's default is 120 seconds, so after a storage pod
+// restarts, a client may not try it again for over a minute. Storage
+// servers that keep two copies of every item report themselves ready
+// only after serving for longer than this cap, so that every client
+// reaches a restarted pod before the next pod of a rolling restart
+// stops.
+const MaximumReconnectBackoff = 10 * time.Second
+
 // BaseClientDialer is a ClientDialer that simply calls gRPC's
-// DialContext() function.
+// DialContext() function, with the reconnect backoff capped at
+// MaximumReconnectBackoff.
 func BaseClientDialer(ctx context.Context, target string, opts ...grpc.DialOption) (grpc.ClientConnInterface, error) {
-	return grpc.DialContext(ctx, target, opts...)
+	backoffConfiguration := backoff.DefaultConfig
+	backoffConfiguration.MaxDelay = MaximumReconnectBackoff
+	return grpc.DialContext(
+		ctx,
+		target,
+		append(
+			[]grpc.DialOption{
+				grpc.WithConnectParams(grpc.ConnectParams{
+					Backoff:           backoffConfiguration,
+					MinConnectTimeout: 20 * time.Second,
+				}),
+			},
+			opts...,
+		)...,
+	)
 }

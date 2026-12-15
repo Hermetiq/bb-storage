@@ -13,6 +13,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/clock"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	handoff_pb "github.com/buildbarn/bb-storage/pkg/proto/handoff"
 	"github.com/buildbarn/bb-storage/pkg/util"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -31,6 +32,14 @@ var (
 			Help:      "Number of Put() calls on replicated sharding, by how many of the item's two homes stored the value.",
 		},
 		[]string{"storage_type", "outcome"})
+	replicatedShardingHintRequests = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "buildbarn",
+			Subsystem: "blobstore",
+			Name:      "sharding_hint_requests_total",
+			Help:      "Number of requests to hold a hint for the home that missed a write, made after writes that only one home stored, by result.",
+		},
+		[]string{"storage_type", "result"})
 	replicatedShardingAttempts = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "buildbarn",
@@ -67,6 +76,25 @@ type ReplicationPolicy struct {
 	// unfound. Other stores read one home and fall through to the
 	// other.
 	ReadBothHomes bool
+
+	// HandoffStorageType is set for stores whose items are handed
+	// off and repaired: a write that only one home stored leaves a
+	// hint for the other with the home that stored it, and gaps that
+	// lookups and reads find are repaired. Stores whose records are
+	// rewritten as actions run leave it unset.
+	HandoffStorageType handoff_pb.StorageType
+}
+
+// IsRepaired returns whether the store's items are handed off and
+// repaired.
+func (p ReplicationPolicy) IsRepaired() bool {
+	return p.HandoffStorageType != handoff_pb.StorageType_STORAGE_TYPE_UNSPECIFIED
+}
+
+// HintSender asks a storage server to hold a hint: to copy an item it
+// stores to the shard named by targetShardKey, which missed the item.
+type HintSender interface {
+	AddHint(ctx context.Context, targetShardKey string, blobDigest digest.Digest) error
 }
 
 type attemptMetrics struct {
@@ -96,6 +124,8 @@ type replicatedShardingBlobAccess[T any] struct {
 	policy         ReplicationPolicy
 	clock          clock.Clock
 	backendTimeout time.Duration
+	hintSenders    []HintSender
+	repairer       Repairer
 
 	getCapabilitiesRound atomic.Uint64
 
@@ -103,6 +133,8 @@ type replicatedShardingBlobAccess[T any] struct {
 	putsBoth                prometheus.Counter
 	putsOne                 prometheus.Counter
 	putsNone                prometheus.Counter
+	hintRequestsAccepted    prometheus.Counter
+	hintRequestsFailed      prometheus.Counter
 	getFallthroughsNotFound prometheus.Counter
 	getFallthroughsError    prometheus.Counter
 	getFallthroughsTimeout  prometheus.Counter
@@ -121,9 +153,16 @@ type replicatedShardingBlobAccess[T any] struct {
 // stores that read both homes). A slow home is never given up on while
 // nothing else has answered, so a call that is slow on both homes
 // waits, up to the caller's deadline, as it would without replication.
-func NewReplicatedShardingBlobAccess[T any](backends []ShardBackend[T], selector ReplicaSelector, policy ReplicationPolicy, clock clock.Clock, backendTimeout time.Duration, storageTypeName string) blobstore.BlobAccess[T] {
+//
+// For stores that the policy says are repaired, hintSenders holds, for
+// each backend, the client with which to ask that backend's storage
+// server to hold hints; an entry may be nil when the backend can't be
+// asked. repairer, which may be nil, is told about gaps that lookups
+// and reads find.
+func NewReplicatedShardingBlobAccess[T any](backends []ShardBackend[T], selector ReplicaSelector, policy ReplicationPolicy, clock clock.Clock, backendTimeout time.Duration, hintSenders []HintSender, repairer Repairer, storageTypeName string) blobstore.BlobAccess[T] {
 	replicatedShardingPrometheusMetrics.Do(func() {
 		prometheus.MustRegister(replicatedShardingPuts)
+		prometheus.MustRegister(replicatedShardingHintRequests)
 		prometheus.MustRegister(replicatedShardingAttempts)
 		prometheus.MustRegister(replicatedShardingGetFallthroughs)
 		prometheus.MustRegister(replicatedShardingAsymmetric)
@@ -135,12 +174,17 @@ func NewReplicatedShardingBlobAccess[T any](backends []ShardBackend[T], selector
 		policy:         policy,
 		clock:          clock,
 		backendTimeout: backendTimeout,
+		hintSenders:    hintSenders,
+		repairer:       repairer,
 
 		attemptMetrics: make([]attemptMetrics, 0, len(backends)),
 
 		putsBoth: replicatedShardingPuts.WithLabelValues(storageTypeName, "both"),
 		putsOne:  replicatedShardingPuts.WithLabelValues(storageTypeName, "one"),
 		putsNone: replicatedShardingPuts.WithLabelValues(storageTypeName, "none"),
+
+		hintRequestsAccepted: replicatedShardingHintRequests.WithLabelValues(storageTypeName, "accepted"),
+		hintRequestsFailed:   replicatedShardingHintRequests.WithLabelValues(storageTypeName, "failed"),
 
 		getFallthroughsNotFound: replicatedShardingGetFallthroughs.WithLabelValues(storageTypeName, "not_found"),
 		getFallthroughsError:    replicatedShardingGetFallthroughs.WithLabelValues(storageTypeName, "error"),
@@ -158,7 +202,39 @@ func NewReplicatedShardingBlobAccess[T any](backends []ShardBackend[T], selector
 			cancelled: replicatedShardingAttempts.WithLabelValues(storageTypeName, backend.Key, "cancelled"),
 		})
 	}
+	if !policy.IsRepaired() {
+		ba.hintSenders = nil
+		ba.repairer = nil
+	}
 	return ba
+}
+
+// repair reports a gap: source has the item, and target lacks it.
+func (ba *replicatedShardingBlobAccess[T]) repair(blobDigest digest.Digest, source, target int) {
+	if ba.repairer != nil {
+		ba.repairer.Repair(blobDigest, source, target)
+	}
+}
+
+// sendHint asks the home that stored an item to hold a hint for the
+// home that missed it, waiting at most backendTimeout. If that fails,
+// the item has one copy until repair finds the gap.
+func (ba *replicatedShardingBlobAccess[T]) sendHint(ctx context.Context, blobDigest digest.Digest, stored, missed int) {
+	if ba.hintSenders == nil {
+		return
+	}
+	hintSender := ba.hintSenders[stored]
+	if hintSender == nil {
+		ba.hintRequestsFailed.Inc()
+		return
+	}
+	ctxWithTimeout, cancel := ba.clock.NewContextWithTimeout(ctx, ba.backendTimeout)
+	defer cancel()
+	if err := hintSender.AddHint(ctxWithTimeout, ba.backends[missed].Key, blobDigest); err != nil {
+		ba.hintRequestsFailed.Inc()
+		return
+	}
+	ba.hintRequestsAccepted.Inc()
 }
 
 // getHomes returns an item's two homes, preferred home first. Which
@@ -241,6 +317,7 @@ func (ba *replicatedShardingBlobAccess[T]) getFromOneHome(ctx context.Context, b
 
 	pending, askedOther := 1, false
 	var notFoundErr error
+	notFoundIndex := -1
 	var errs []error
 	for pending > 0 {
 		select {
@@ -250,12 +327,14 @@ func (ba *replicatedShardingBlobAccess[T]) getFromOneHome(ctx context.Context, b
 				if notFoundErr != nil {
 					// The other home lacks the item.
 					ba.asymmetricGet.Inc()
+					ba.repair(blobDigest, result.index, notFoundIndex)
 				}
 				return result.value, nil
 			}
 			if status.Code(result.err) == codes.NotFound {
 				if notFoundErr == nil {
 					notFoundErr = result.err
+					notFoundIndex = result.index
 				}
 				if !askedOther {
 					ba.getFallthroughsNotFound.Inc()
@@ -331,7 +410,10 @@ func (ba *replicatedShardingBlobAccess[T]) getFromBothHomes(ctx context.Context,
 	for _, result := range byIndex {
 		if result.err == nil {
 			if r := byIndex[1-slot(result.index)]; status.Code(r.err) == codes.NotFound {
+				// Fill the gap. A home that holds a
+				// different result is left alone.
 				ba.asymmetricGet.Inc()
+				ba.repair(blobDigest, result.index, r.index)
 			}
 			return result.value, nil
 		}
@@ -402,8 +484,14 @@ func (ba *replicatedShardingBlobAccess[T]) Put(ctx context.Context, blobDigest d
 		return nil
 	case errs[0] == nil || errs[1] == nil:
 		// A degraded write: the item has one copy until the
-		// missed home receives it.
+		// missed home receives it. Ask the home that stored it
+		// to hand it over.
 		ba.putsOne.Inc()
+		if errs[0] == nil {
+			ba.sendHint(ctx, blobDigest, homes[0], homes[1])
+		} else {
+			ba.sendHint(ctx, blobDigest, homes[1], homes[0])
+		}
 		return nil
 	default:
 		ba.putsNone.Inc()
@@ -508,12 +596,13 @@ func (ba *replicatedShardingBlobAccess[T]) FindMissing(ctx context.Context, dige
 	missing := digest.NewSetBuilder(0)
 	var unresolvedErrs []error
 	for i, blobDigest := range items {
-		answered, present := 0, 0
+		answered, present, presentIndex := 0, 0, -1
 		for _, index := range homes[i] {
 			if m := missingPerBackend[index]; m != nil {
 				answered++
 				if _, ok := m[blobDigest]; !ok {
 					present++
+					presentIndex = index
 				}
 			}
 		}
@@ -521,6 +610,11 @@ func (ba *replicatedShardingBlobAccess[T]) FindMissing(ctx context.Context, dige
 		case present > 0:
 			if answered == 2 && present == 1 {
 				ba.asymmetricFindMissing.Inc()
+				missingIndex := homes[i][0]
+				if missingIndex == presentIndex {
+					missingIndex = homes[i][1]
+				}
+				ba.repair(blobDigest, presentIndex, missingIndex)
 			}
 		case answered > 0:
 			missing.Add(blobDigest)

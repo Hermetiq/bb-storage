@@ -191,13 +191,23 @@ func newReplicatedSetup(t *testing.T, domains []string) *replicatedSetup {
 // selector built from the same configuration, as a process that has
 // just started would.
 func (s *replicatedSetup) newClient(t *testing.T, policy sharding.ReplicationPolicy) blobstore.BlobAccess[[]byte] {
+	return s.newClientWithHandoff(t, policy, nil, nil)
+}
+
+func (s *replicatedSetup) backends() []sharding.ShardBackend[[]byte] {
 	backends := make([]sharding.ShardBackend[[]byte], 0, len(s.pods))
 	for index, pod := range s.pods {
 		backends = append(backends, sharding.ShardBackend[[]byte]{Backend: pod, Key: fmt.Sprintf("%d", index)})
 	}
+	return backends
+}
+
+// newClientWithHandoff creates a fresh client that asks hintSenders to
+// hold hints after degraded writes, and tells repairer about gaps.
+func (s *replicatedSetup) newClientWithHandoff(t *testing.T, policy sharding.ReplicationPolicy, hintSenders []sharding.HintSender, repairer sharding.Repairer) blobstore.BlobAccess[[]byte] {
 	selector, err := sharding.NewRendezvousReplicaSelector(newShards(len(s.pods)), s.domains)
 	require.NoError(t, err)
-	return sharding.NewReplicatedShardingBlobAccess(backends, selector, policy, s.clock, 5*time.Second, "test")
+	return sharding.NewReplicatedShardingBlobAccess(s.backends(), selector, policy, s.clock, 5*time.Second, hintSenders, repairer, "test")
 }
 
 // homes returns a digest's preferred and other home, computed the

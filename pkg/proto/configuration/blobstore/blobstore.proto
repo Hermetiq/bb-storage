@@ -379,6 +379,30 @@ message ShardingReplicationConfiguration {
   // this never turns a slow call that succeeds into a failure. Must be
   // positive. Recommended value: 5s.
   google.protobuf.Duration backend_timeout = 1;
+
+  // Background repair of items that lookups and reads find on one home
+  // but not the other. Only the Content Addressable Storage and the
+  // Action Cache are repaired. Unset: this process never repairs.
+  // Frontends set it; schedulers and workers leave it unset.
+  ShardingRepairConfiguration repair = 2;
+}
+
+// Hermetiq fork: limits of the background repair of a sharding blob
+// access that keeps two copies of every item. Every field must be
+// positive.
+message ShardingRepairConfiguration {
+  // Copies waiting for this store in this process. When the queue is
+  // full, new copies are dropped and counted; lookups and reads find
+  // them again later. Recommended value: 100000.
+  uint32 maximum_queue_size = 1;
+
+  // Copies in flight for this store in this process. Recommended
+  // value: 16.
+  uint32 concurrency = 2;
+
+  // Copies in flight from, or into, any one shard, for this store in
+  // this process. Recommended value: 4.
+  uint32 maximum_concurrency_per_shard = 3;
 }
 
 message MirroredBlobAccessConfiguration {
