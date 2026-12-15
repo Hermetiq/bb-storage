@@ -75,6 +75,63 @@ func TestChunkMappingValidatingBlobAccessGetMissingBlob(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
+func TestChunkMappingValidatingBlobAccessFindMissing(t *testing.T) {
+	ctrl, ctx := gomock.WithContext(context.Background(), t)
+
+	chunkStorage := mock.NewMockBlobAccess[*chunk.Chunk](ctrl)
+	chunkMappingStorage := mock.NewMockBlobAccess[chunk.Mapping](ctrl)
+	validatingCMS := chunkmappingvalidating.NewChunkMappingValidatingBlobAccess(chunkMappingStorage, chunkStorage, mock.NewMockCDCParametersFetcher(ctrl), mock.NewMockReader[[]byte](ctrl), mock.NewMockReaderPutter(ctrl))
+
+	blobDigest := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "deadbeefdeadbeefdeadbeefdeadbeef", 2048)
+	chunk1Digest := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "abbaabbaabbaabbaabbaabbaabbaabba", 1024)
+	chunk2Digest := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "cafebabecafebabecafebabecafebabe", 1024)
+	storedChunkMapping, err := chunk.NewMappingFromDigests([]digest.Digest{chunk1Digest, chunk2Digest}, uint64(blobDigest.GetSizeBytes()), false)
+	require.NoError(t, err)
+	chunks := digest.NewSetBuilder(2).Add(chunk1Digest).Add(chunk2Digest).Build()
+
+	t.Run("Complete", func(t *testing.T) {
+		chunkMappingStorage.EXPECT().FindMissing(ctx, blobDigest.ToSingletonSet()).Return(digest.EmptySet, nil)
+		chunkMappingStorage.EXPECT().Get(ctx, blobDigest).Return(storedChunkMapping, nil)
+		chunkStorage.EXPECT().FindMissing(ctx, chunks).Return(digest.EmptySet, nil)
+
+		missing, err := validatingCMS.FindMissing(ctx, blobDigest.ToSingletonSet())
+		require.NoError(t, err)
+		require.Equal(t, digest.EmptySet, missing)
+	})
+
+	t.Run("ChunkMissing", func(t *testing.T) {
+		chunkMappingStorage.EXPECT().FindMissing(ctx, blobDigest.ToSingletonSet()).Return(digest.EmptySet, nil)
+		chunkMappingStorage.EXPECT().Get(ctx, blobDigest).Return(storedChunkMapping, nil)
+		chunkStorage.EXPECT().FindMissing(ctx, chunks).Return(chunk2Digest.ToSingletonSet(), nil)
+
+		missing, err := validatingCMS.FindMissing(ctx, blobDigest.ToSingletonSet())
+		require.NoError(t, err)
+		require.Equal(t, blobDigest.ToSingletonSet(), missing)
+	})
+
+	t.Run("MappingVanished", func(t *testing.T) {
+		// The mapping was reported present, but is gone by the
+		// time it is read, for example because it was evicted,
+		// or because the pod that reported it stopped. It is
+		// reported missing, so that the client uploads it again.
+		chunkMappingStorage.EXPECT().FindMissing(ctx, blobDigest.ToSingletonSet()).Return(digest.EmptySet, nil)
+		chunkMappingStorage.EXPECT().Get(ctx, blobDigest).Return(chunk.Mapping{}, status.Error(codes.NotFound, "Object not found"))
+
+		missing, err := validatingCMS.FindMissing(ctx, blobDigest.ToSingletonSet())
+		require.NoError(t, err)
+		require.Equal(t, blobDigest.ToSingletonSet(), missing)
+	})
+
+	t.Run("MappingReadFails", func(t *testing.T) {
+		// Errors other than NotFound still fail the call.
+		chunkMappingStorage.EXPECT().FindMissing(ctx, blobDigest.ToSingletonSet()).Return(digest.EmptySet, nil)
+		chunkMappingStorage.EXPECT().Get(ctx, blobDigest).Return(chunk.Mapping{}, status.Error(codes.Unavailable, "Pod is down"))
+
+		_, err := validatingCMS.FindMissing(ctx, blobDigest.ToSingletonSet())
+		require.Equal(t, codes.Unavailable, status.Code(err))
+	})
+}
+
 func TestChunkMappingValidatingBlobAccessPutManualSplice(t *testing.T) {
 	ctrl, ctx := gomock.WithContext(context.Background(), t)
 
