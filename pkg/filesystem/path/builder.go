@@ -109,14 +109,23 @@ func (b *Builder) GetWindowsString(format WindowsPathFormat) (string, error) {
 		prefix = "\\"
 	}
 
-	// Emit trailing slash in case the path refers to a directory,
-	// or a dot or slash if the path is empty. The suffix is been
-	// constructed by platform-independent code that uses forward
-	// slashes. To construct a Windows path we must use a
+	// If the path refers to a directory we should emit a trailing slash,
+	// and since the suffix has been constructed by platform-independent code
+	// that uses forward slashes we need to convert the path to use a
 	// backslash.
+	//
+	// Unfortunately, a trailing backslash is not a valid pathname component:
+	// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/ffb795f3-027d-4a3c-997d-3085f2332f6f
+	// Instead we emit `\.` and rely on win32 path normalization. However,
+	// for WindowsPathFormatDevicePath we cannot do this as device paths
+	// bypass win32 path normalization so have to just emit a backlash.
 	suffix := b.suffix
 	if suffix == "/" {
-		suffix = "\\"
+		if format == WindowsPathFormatDevicePath {
+			suffix = "\\"
+		} else {
+			suffix = "\\."
+		}
 	}
 	out.WriteString(suffix)
 	return out.String(), nil
@@ -218,6 +227,62 @@ func (b *Builder) Join(scopeWalker ScopeWalker) (*Builder, ScopeWalker) {
 	newB.components = append([]string(nil), b.components...)
 	newB.addTrailingSlash()
 	return &newB, newB.getScopeWalker(scopeWalker)
+}
+
+// StripTrailingSlash returns a copy of the path that does not have a
+// trailing slash. Paths that don't contain any filenames (e.g., "/" and
+// ".") are returned as is, as these always refer to a directory.
+func (b *Builder) StripTrailingSlash() *Builder {
+	newB := *b
+	newB.components = append([]string(nil), b.components...)
+	if len(newB.components) > 0 {
+		newB.suffix = ""
+	}
+	return &newB
+}
+
+// RelativeToReversible returns a relative path that needs to be
+// traversed to get from directory base to the location of the path.
+//
+// It is assumed that base resides in the same scope as the path. If the
+// path is relative, base is interpreted as being relative to the same
+// directory. If the path is absolute, base is interpreted as being
+// relative to the root directory of the path, which may be the root
+// directory of a drive letter or UNC share. This means that this
+// function can never fail. The trailing slash of the path is preserved.
+//
+// Components of base following the common prefix of both paths are
+// replaced by ".." components. This is only correct if these components
+// are reversible, meaning that they are directories and not symbolic
+// links. ".." components contained in the path are never part of the
+// common prefix.
+func (b *Builder) RelativeToReversible(base ForwardPath) *Builder {
+	matchingCount := 0
+	for matchingCount < len(b.components) && matchingCount < len(base.components) && b.components[matchingCount] == base.components[matchingCount].String() {
+		matchingCount++
+	}
+
+	up := len(base.components) - matchingCount
+	components := make([]string, 0, up+len(b.components)-matchingCount)
+	for i := 0; i < up; i++ {
+		components = append(components, "..")
+	}
+	components = append(components, b.components[matchingCount:]...)
+
+	newB := &Builder{
+		components: components,
+		// Components that were reversible in the original
+		// path remain reversible. The ".." components that
+		// were added are not.
+		firstReversibleIndex: up + max(b.firstReversibleIndex-matchingCount, 0),
+		suffix:               b.suffix,
+	}
+	if len(components) == 0 {
+		newB.suffix = "."
+	} else if components[len(components)-1] == ".." {
+		newB.suffix = ""
+	}
+	return newB
 }
 
 type buildingScopeWalker struct {
@@ -381,5 +446,5 @@ func (rp builderRelativeParser) ParseFirstComponent(componentWalker ComponentWal
 	if err != nil || r == nil {
 		return nil, nil, err
 	}
-	return r, nil, nil
+	return *r, nil, nil
 }

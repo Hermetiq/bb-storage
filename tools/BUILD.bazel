@@ -1,6 +1,7 @@
 # gazelle:ignore
 
 load("@aspect_bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@rules_img//img:signing.bzl", "signing_config")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
 # When built with --stamp, creates a non-deterministic output file for pushing images to a remote registry.
@@ -8,10 +9,34 @@ load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 expand_template(
     name = "stamped_tags",
     out = "_stamped.tags.txt",
-    stamp_substitutions = {"_TAG_": "{{BUILD_SCM_TIMESTAMP}}-{{BUILD_SCM_REVISION}}"},
+    stamp_substitutions = {"_TAG_": "{{STABLE_BUILD_SCM_TIMESTAMP}}-{{STABLE_BUILD_SCM_REVISION}}"},
     substitutions = {"_TAG_": "0.0.0"},
     template = ["_TAG_"],
     visibility = ["//visibility:public"],
+)
+
+# Keyless cosign signing of pushed container images. The signer requests
+# the GitHub Actions OIDC identity token itself at signing time, which
+# requires the job to have the 'id-token: write' permission. Enabled
+# with --config=sign.
+signing_config(
+    name = "cosign_keyless",
+    args = [
+        "--oidc-provider=github-actions",
+        "--fulcio-url=https://fulcio.sigstore.dev",
+        "--rekor-url=https://rekor.sigstore.dev",
+        "--tlog-upload=true",
+        "--timestamp-server-url=https://timestamp.sigstore.dev/api/v1/timestamp",
+    ],
+    tool = "@rules_img_signer_cosign",
+    targets = [
+        # The image index and each platform image ("--recursive").
+        "roots",
+        "child_manifests",
+        # An in-toto attestation of each SBOM about its image.
+        "sbom_attestations",
+    ],
+    tags = ["manual"],
 )
 
 sh_binary(

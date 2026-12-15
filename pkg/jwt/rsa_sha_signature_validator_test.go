@@ -1,6 +1,7 @@
 package jwt_test
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -8,7 +9,6 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/pem"
-	"hash"
 	"testing"
 
 	"github.com/buildbarn/bb-storage/pkg/jwt"
@@ -46,7 +46,8 @@ mwIDAQAB
 			0x79, 0xe4, 0xe4, 0xad, 0x7b, 0x1d, 0x63, 0xff,
 			0xdd, 0xc6, 0x07, 0x07, 0x0e, 0xc0, 0x84, 0x76,
 			0xa5, 0x7b, 0x9c, 0x24, 0xcb, 0xaf, 0xac, 0x54,
-		}))
+		},
+	))
 
 	// RSA with SHA-256, both with a valid and invalid signature.
 	require.True(t, signatureValidator.ValidateSignature(
@@ -86,7 +87,8 @@ mwIDAQAB
 			0x83, 0xc0, 0x6a, 0x11, 0x11, 0x25, 0xac, 0x27,
 			0xb6, 0x1a, 0x34, 0x9b, 0x2f, 0x78, 0xd9, 0x78,
 			0x5e, 0x54, 0xb9, 0x86, 0xc0, 0xb3, 0x01, 0x91,
-		}))
+		},
+	))
 	require.False(t, signatureValidator.ValidateSignature(
 		"RS256",
 		/* keyID = */ nil,
@@ -124,7 +126,8 @@ mwIDAQAB
 			0xfe, 0xd4, 0x71, 0xb9, 0x03, 0x43, 0xca, 0xa6,
 			0xc7, 0xbd, 0x8a, 0x20, 0xb2, 0x7d, 0x6e, 0x69,
 			0x9b, 0xaf, 0x56, 0x77, 0xa8, 0xe0, 0x8c, 0x57,
-		}))
+		},
+	))
 
 	// RSA with SHA-384, both with a valid and invalid signature.
 	require.True(t, signatureValidator.ValidateSignature(
@@ -164,7 +167,8 @@ mwIDAQAB
 			0xc5, 0x78, 0x67, 0x40, 0x58, 0xaf, 0x17, 0x9b,
 			0xef, 0xba, 0x00, 0xee, 0x32, 0x61, 0x87, 0xdf,
 			0x78, 0x44, 0x03, 0xf3, 0x08, 0x6d, 0x21, 0x99,
-		}))
+		},
+	))
 	require.False(t, signatureValidator.ValidateSignature(
 		"RS384",
 		/* keyID = */ nil,
@@ -202,7 +206,8 @@ mwIDAQAB
 			0x65, 0xd1, 0x1e, 0x76, 0xd2, 0xbc, 0x4d, 0xf8,
 			0x65, 0x5e, 0xf2, 0x21, 0xd1, 0x45, 0x4d, 0xe1,
 			0x04, 0xda, 0xbe, 0x15, 0x8b, 0x43, 0x1f, 0x19,
-		}))
+		},
+	))
 
 	// RSA with SHA-512, both with a valid and invalid signature.
 	require.True(t, signatureValidator.ValidateSignature(
@@ -242,7 +247,8 @@ mwIDAQAB
 			0x47, 0x8f, 0x03, 0x3f, 0x3b, 0x76, 0xea, 0xb2,
 			0xcd, 0x23, 0x29, 0x08, 0x1d, 0x26, 0x08, 0xeb,
 			0x84, 0xdc, 0x25, 0x36, 0x54, 0xcb, 0x46, 0x79,
-		}))
+		},
+	))
 	require.False(t, signatureValidator.ValidateSignature(
 		"RS512",
 		/* keyID = */ nil,
@@ -280,65 +286,132 @@ mwIDAQAB
 			0x83, 0x51, 0xf3, 0x31, 0xa3, 0x0a, 0xb6, 0x82,
 			0x21, 0x5d, 0x0e, 0x9c, 0xf2, 0x7d, 0x07, 0x0f,
 			0x54, 0x13, 0xc7, 0xef, 0xe0, 0x25, 0xec, 0xe5,
-		}))
-}
+		},
+	))
 
-func TestRSASHASignatureValidator_RSAPSS(t *testing.T) {
-	// Generate a fresh RSA key pair so that we hold the private key
-	// and can create RSA-PSS (PS256/PS384/PS512) signatures ourselves.
-	// The assertions below are relational and hold regardless of the
-	// specific key that is generated.
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	// RSA-PSS uses a different (statically embedded) private key
+	// because PSS signatures are randomized via salt and so must be
+	// generated at test time. The "invalid signature" cases below
+	// flip a byte of the valid signature at runtime.
+	pssBlock, _ := pem.Decode([]byte(`-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC16sKpfp7wxsn+
+nRsNgITBsn9vGOOVgRIw+Vm/riMo0b+8k2rKjhBnuY2+5ibn1bSC4m0U227FdaSQ
+DhurnIx0+/ose5kPPii7tg/jA3Zh/awha+s+I7wvXFiZfqsKjMRtQKrMLLH4xSYR
+mDOQt9lAeCRBxBv//ft8p8oKHbQ93TfTiXUQx0l9dHl9vu82PAAPT5Qpi2Afl8m1
+Z8IomeBdj5W9XhwcoIINvexrwr6L/qmMTeqa+0fU/1A9js8AsTeZdAn1WsoGsx+y
+3VHvC+rGQ6vrAF5PBMN5dhCn1mBaqiLSeLJAuP214bYkINjDitCHuqazDXQS7W4b
+QQ7GLalbAgMBAAECggEAASYwgJ2aJ286C2+2ogkzzX1xLKR9m44rLUAF/x38ft+E
+VI6h2BG5rM4RRSlzCXfiIgmIIt+X/YtWtMpCBn2AraSB2hIVz3DXFQh7ZTW6Y7gU
+hEmIPOZA5BOzQ5T3Q6PMAdyst4l4vleQe//4I2vl5XBc2kWA38cc9ZahwhqZ7uIa
+JCHTXRZ/i0bYXSCks0j+C4gXpquiv1E9L+vNZcuLooHCrrmO9c0oUkosnTRaV9zB
+cUdYQofyNRlt8+eY/BsTan6cte4DzKVp6EtLO5R+WLgQyOgiCMMUxVWHhHG/oW50
+TX0i1ZWXWg+NGWmkGvYfXFUAv0oU5zIGC0T8fn1toQKBgQDaq8+9QTMIUKL12UTX
+ShbdieJEdzdzIqCURWPrZ/AeZHmVpshTYhKcAt6kSRMSuxkuN0S4USWRwXjpexEV
+nqll10J3lkJb6Z6hRmZyTIPDPX5DLe1/lgKWZHYXu9ZXl9+0ZS9DwuMLJUpoZ+UQ
+z3gd/LEidaSwUwFRjyCIPwZEWQKBgQDU+MA2oKtchZ8H/OXLSlNOuAwdwZwD5Xn9
+EWmrt2xGROZFC04/2WY/bYC7iLxRZxid8GANQ4Ya1yaGFt2jTjSjB26piLHzRSQ6
+lcUURfKOqyTxaaV1DGpZWNVlxOER7Mlb6U4tvKUjAwwTA4FVzZgQQJwErXAQ34D8
+1HTEsAN00wKBgQCaWRnaOVI/NUPBiunHmNlI6JGYyBmQoEl+PviHaicYHM2hb0cJ
+bDk8e94RUi8vUnc0ovhTrZt6JXkmPKLTgtmJNAcLiDkwzVcV+S5I0W9T+WzNGHcC
+Tq1m4GRm3kQuMdpKZ/2Ts9U0wc6ioWsTkY30hK+3ZhioCP7uRbutz+apiQKBgF4O
+vlViAEyMdwAAITz3RnOttSwvJchSwN2ToyfDin4+T7SOmbB5Qz8gDYrFiOYqsiSO
+1N0GxWN1Qf5Weux0zapyzdzyEiVuk+GL485gVg/MZjR4hCp9oTp0kUqw+PYBrax6
+DZ0Fg6lC30JGegh7FH2ZC07FiojpLP58llWHpv8hAoGALLmiK8EpcluJhKRt+P3q
+gPKxDMHohCfDuaSRTVANbaOL4s84j+COYlbG3IFtsCyCZTd1vTQKcB7qZOtTmzoe
+CaCi05WOYzU+tEoyjIQnkmvuYKfY6RPLWaOrEl+yFe7cpCV2f/vqJNvTX1C+aH8L
+j5iYg0ok2Rc6EhMzXc5kxUY=
+-----END PRIVATE KEY-----`))
+	require.NotNil(t, pssBlock)
+	pssParsedKey, err := x509.ParsePKCS8PrivateKey(pssBlock.Bytes)
 	require.NoError(t, err)
-	signatureValidator := jwt.NewRSASHASignatureValidator(&key.PublicKey)
+	pssKey := pssParsedKey.(*rsa.PrivateKey)
+	pssValidator := jwt.NewRSASHASignatureValidator(&pssKey.PublicKey)
 
-	const headerAndPayload = "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0"
+	// RSA-PSS with SHA-256, both with a valid and invalid signature.
+	ps256Digest := sha256.Sum256([]byte("eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"))
+	ps256ValidSig, err := rsa.SignPSS(rand.Reader, pssKey, crypto.SHA256, ps256Digest[:],
+		&rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
+	require.NoError(t, err)
+	ps256InvalidSig := bytes.Clone(ps256ValidSig)
+	ps256InvalidSig[0] ^= 0xff
+	require.True(t, pssValidator.ValidateSignature(
+		"PS256",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps256ValidSig,
+	))
+	require.False(t, pssValidator.ValidateSignature(
+		"RS256",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps256ValidSig,
+	))
+	require.False(t, pssValidator.ValidateSignature(
+		"PS256",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps256InvalidSig,
+	))
 
-	algos := []struct {
-		name     string
-		alg      string
-		pkcs1Alg string
-		hash     crypto.Hash
-		hasher   func() hash.Hash
-	}{
-		{name: "PS256", alg: "PS256", pkcs1Alg: "RS256", hash: crypto.SHA256, hasher: sha256.New},
-		{name: "PS384", alg: "PS384", pkcs1Alg: "RS384", hash: crypto.SHA384, hasher: sha512.New384},
-		{name: "PS512", alg: "PS512", pkcs1Alg: "RS512", hash: crypto.SHA512, hasher: sha512.New},
-	}
-	for _, a := range algos {
-		t.Run(a.name, func(t *testing.T) {
-			hasher := a.hasher()
-			hasher.Write([]byte(headerAndPayload))
-			digest := hasher.Sum(nil)
-			signature, err := rsa.SignPSS(
-				rand.Reader, key, a.hash, digest,
-				&rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: a.hash})
-			require.NoError(t, err)
+	// RSA-PSS with SHA-384, both with a valid and invalid signature.
+	ps384Digest := sha512.Sum384([]byte("eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"))
+	ps384ValidSig, err := rsa.SignPSS(rand.Reader, pssKey, crypto.SHA384, ps384Digest[:],
+		&rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA384})
+	require.NoError(t, err)
+	ps384InvalidSig := bytes.Clone(ps384ValidSig)
+	ps384InvalidSig[0] ^= 0xff
+	require.True(t, pssValidator.ValidateSignature(
+		"PS384",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps384ValidSig,
+	))
+	require.False(t, pssValidator.ValidateSignature(
+		"RS384",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps384ValidSig,
+	))
+	require.False(t, pssValidator.ValidateSignature(
+		"PS384",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps384InvalidSig,
+	))
 
-			// A valid RSA-PSS signature must be accepted.
-			require.True(t, signatureValidator.ValidateSignature(
-				a.alg /* keyID = */, nil, headerAndPayload, signature))
+	// RSA-PSS with SHA-512, both with a valid and invalid signature.
+	ps512Digest := sha512.Sum512([]byte("eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"))
+	ps512ValidSig, err := rsa.SignPSS(rand.Reader, pssKey, crypto.SHA512, ps512Digest[:],
+		&rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA512})
+	require.NoError(t, err)
+	ps512InvalidSig := bytes.Clone(ps512ValidSig)
+	ps512InvalidSig[0] ^= 0xff
+	require.True(t, pssValidator.ValidateSignature(
+		"PS512",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps512ValidSig,
+	))
+	require.False(t, pssValidator.ValidateSignature(
+		"RS512",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps512ValidSig,
+	))
+	require.False(t, pssValidator.ValidateSignature(
+		"PS512",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		ps512InvalidSig,
+	))
 
-			// A corrupted signature must be rejected.
-			corruptSignature := append([]byte(nil), signature...)
-			corruptSignature[0] ^= 0xff
-			require.False(t, signatureValidator.ValidateSignature(
-				a.alg /* keyID = */, nil, headerAndPayload, corruptSignature))
-
-			// Cross-scheme verification must fail: a PSS signature
-			// must not validate when interpreted as PKCS#1 v1.5.
-			require.False(t, signatureValidator.ValidateSignature(
-				a.pkcs1Alg /* keyID = */, nil, headerAndPayload, signature))
-		})
-	}
-
-	t.Run("PKCS1v15_signature_rejected_as_PSS", func(t *testing.T) {
-		// Cross-scheme verification the other way: a PKCS#1 v1.5
-		// signature must not validate as RSA-PSS.
-		digest := sha256.Sum256([]byte(headerAndPayload))
-		signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
-		require.NoError(t, err)
-		require.False(t, signatureValidator.ValidateSignature(
-			"PS256" /* keyID = */, nil, headerAndPayload, signature))
-	})
+	// A PKCS#1 v1.5 signature must also be rejected under a PSS algorithm.
+	pkcs1Sig, err := rsa.SignPKCS1v15(rand.Reader, pssKey, crypto.SHA256, ps256Digest[:])
+	require.NoError(t, err)
+	require.False(t, pssValidator.ValidateSignature(
+		"PS256",
+		/* keyID = */ nil,
+		"eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+		pkcs1Sig,
+	))
 }
