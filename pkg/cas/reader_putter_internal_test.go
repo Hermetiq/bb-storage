@@ -40,7 +40,7 @@ func newFakeChunkStorage() *fakeChunkStorage {
 	return &fakeChunkStorage{chunks: map[digest.Digest]*chunk.Chunk{}}
 }
 
-func (s *fakeChunkStorage) Get(ctx context.Context, d digest.Digest) (*chunk.Chunk, error) {
+func (*fakeChunkStorage) Get(ctx context.Context, d digest.Digest) (*chunk.Chunk, error) {
 	panic("not used")
 }
 
@@ -95,9 +95,9 @@ func (s *fakeChunkStorage) FindMissing(ctx context.Context, digests digest.Set) 
 	return missing.Build(), nil
 }
 
-func (s *fakeChunkStorage) Prefetch(ctx context.Context, digests digest.Set) error { return nil }
+func (*fakeChunkStorage) Prefetch(ctx context.Context, digests digest.Set) error { return nil }
 
-func (s *fakeChunkStorage) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
+func (*fakeChunkStorage) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
 	panic("not used")
 }
 
@@ -109,7 +109,7 @@ type fakeChunkMappingStorage struct {
 	mappings     map[digest.Digest]chunk.Mapping
 }
 
-func (s *fakeChunkMappingStorage) Get(ctx context.Context, d digest.Digest) (chunk.Mapping, error) {
+func (*fakeChunkMappingStorage) Get(ctx context.Context, d digest.Digest) (chunk.Mapping, error) {
 	panic("not used")
 }
 
@@ -128,13 +128,13 @@ func (s *fakeChunkMappingStorage) Put(ctx context.Context, d digest.Digest, m ch
 	return nil
 }
 
-func (s *fakeChunkMappingStorage) FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error) {
+func (*fakeChunkMappingStorage) FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error) {
 	panic("not used")
 }
 
-func (s *fakeChunkMappingStorage) Prefetch(ctx context.Context, digests digest.Set) error { return nil }
+func (*fakeChunkMappingStorage) Prefetch(ctx context.Context, digests digest.Set) error { return nil }
 
-func (s *fakeChunkMappingStorage) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
+func (*fakeChunkMappingStorage) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
 	panic("not used")
 }
 
