@@ -322,15 +322,20 @@ func (ba *replicatedShardingBlobAccess[T]) Get(ctx context.Context, blobDigest d
 // preferred home says NotFound, fails with an infrastructure error, or
 // hasn't answered within backendTimeout. In the last case the first
 // request keeps running, and whichever home has the item first wins.
+//
+// Once one home says NotFound, the item is missing unless the other
+// home has it. If that home still hasn't answered backendTimeout later,
+// it is given up on.
 func (ba *replicatedShardingBlobAccess[T]) getFromOneHome(ctx context.Context, blobDigest digest.Digest) (T, error) {
 	var zero T
 	preferred, other := ba.getHomes(blobDigest)
 	ctxWithCancel, cancel := context.WithCancelCause(ctx)
 	// Whether the preferred home has taken longer than backendTimeout,
-	// and still hasn't answered.
-	preferredTimedOut := false
+	// and still hasn't answered, and whether the last home that hasn't
+	// answered was given up on.
+	preferredTimedOut, gaveUp := false, false
 	defer func() {
-		if preferredTimedOut {
+		if preferredTimedOut || gaveUp {
 			cancel(errBackendTimeout)
 		} else {
 			cancel(nil)
@@ -343,6 +348,7 @@ func (ba *replicatedShardingBlobAccess[T]) getFromOneHome(ctx context.Context, b
 	defer timer.Stop()
 
 	pending, askedOther := 1, false
+	var giveUpChannel <-chan time.Time
 	var notFoundErr error
 	notFoundIndex := -1
 	var errs []error
@@ -384,6 +390,11 @@ func (ba *replicatedShardingBlobAccess[T]) getFromOneHome(ctx context.Context, b
 				ba.startGet(ctxWithCancel, other, blobDigest, results)
 				pending++
 			}
+			if pending > 0 && notFoundErr != nil {
+				var giveUpTimer clock.Timer
+				giveUpTimer, giveUpChannel = ba.clock.NewTimer(ba.backendTimeout)
+				defer giveUpTimer.Stop()
+			}
 		case <-timerChannel:
 			timerChannel = nil
 			if !askedOther {
@@ -393,6 +404,9 @@ func (ba *replicatedShardingBlobAccess[T]) getFromOneHome(ctx context.Context, b
 				ba.startGet(ctxWithCancel, other, blobDigest, results)
 				pending++
 			}
+		case <-giveUpChannel:
+			gaveUp = true
+			return zero, notFoundErr
 		}
 	}
 	// Neither home had the item. A home that answered NotFound

@@ -139,6 +139,76 @@ func TestReplicatedShardingWaitsForTheOnlyLiveHome(t *testing.T) {
 	})
 }
 
+func TestReplicatedShardingGetGivesUpAfterNotFound(t *testing.T) {
+	// One home lacks the item, and the other hangs. As for FindMissing()
+	// and reads from both homes, the item is missing once the hung home
+	// has had backendTimeout to say otherwise.
+	ctx := context.Background()
+	d := newTestDigest("not found and hung")
+	start := func(s *replicatedSetup, hung, lacking *fakePod) (chan struct{}, <-chan error) {
+		block := make(chan struct{})
+		hung.set(func(p *fakePod) { p.block = block })
+		ba := s.newClient(t, sharding.ReplicationPolicy{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := ba.Get(ctx, d)
+			done <- err
+		}()
+		return block, done
+	}
+	requireNotFound := func(t *testing.T, done <-chan error) {
+		t.Helper()
+		select {
+		case err := <-done:
+			require.Equal(t, codes.NotFound, status.Code(err))
+		case <-time.After(2 * time.Second):
+			t.Fatal("Get kept waiting for the hung home")
+		}
+	}
+
+	t.Run("OtherHomeHangs", func(t *testing.T) {
+		s := newReplicatedSetup(t, fourPodsInTwoZones)
+		preferred, other := s.homes(d)
+		_, done := start(s, other, preferred)
+		// The first timer is for the preferred home, which has
+		// answered. The second gives up on the other home.
+		s.clock.fireTimer(t, 2)
+		requireNotFound(t, done)
+	})
+
+	t.Run("PreferredHomeHangs", func(t *testing.T) {
+		s := newReplicatedSetup(t, fourPodsInTwoZones)
+		preferred, other := s.homes(d)
+		_, done := start(s, preferred, other)
+		s.clock.fireTimer(t, 1)
+		s.clock.fireTimer(t, 2)
+		requireNotFound(t, done)
+	})
+
+	t.Run("SlowHomeAnswersInTime", func(t *testing.T) {
+		s := newReplicatedSetup(t, fourPodsInTwoZones)
+		preferred, other := s.homes(d)
+		other.set(func(p *fakePod) { p.items[d] = []byte("value") })
+		block, done := start(s, other, preferred)
+		require.Eventually(t, func() bool { return other.callCount() == 1 }, 5*time.Second, time.Millisecond)
+		close(block)
+		require.NoError(t, <-done)
+	})
+
+	t.Run("OnlyLiveHomeIsWaitedFor", func(t *testing.T) {
+		// The preferred home failed instead of lacking the item, so
+		// only the slow home can answer.
+		s := newReplicatedSetup(t, fourPodsInTwoZones)
+		preferred, other := s.homes(d)
+		preferred.set(func(p *fakePod) { p.err = errPodStopped })
+		other.set(func(p *fakePod) { p.items[d] = []byte("value") })
+		block, done := start(s, other, preferred)
+		requireStillRunning(t, s, done)
+		close(block)
+		require.NoError(t, <-done)
+	})
+}
+
 func TestReplicatedShardingFindMissingGivesUpWhenWaitingCantHelp(t *testing.T) {
 	// Both homes of one digest are stopped, so the call fails whatever
 	// the slow pod says. The slow pod's own digest has been answered by
@@ -175,6 +245,11 @@ func TestReplicatedShardingCountsEachAttemptOnce(t *testing.T) {
 			_, err := s.newClient(t, sharding.ReplicationPolicy{}).Get(ctx, d)
 			require.NoError(t, err)
 		},
+		"GetNotFound": func(t *testing.T, s *replicatedSetup, d digest.Digest) {
+			s.pods[2].set(func(p *fakePod) { delete(p.items, d) })
+			_, err := s.newClient(t, sharding.ReplicationPolicy{}).Get(ctx, d)
+			require.Equal(t, codes.NotFound, status.Code(err))
+		},
 		"GetFromBothHomes": func(t *testing.T, s *replicatedSetup, d digest.Digest) {
 			_, err := s.newClient(t, sharding.ReplicationPolicy{ReadBothHomes: true}).Get(ctx, d)
 			require.NoError(t, err)
@@ -208,6 +283,10 @@ func TestReplicatedShardingCountsEachAttemptOnce(t *testing.T) {
 				call(t, s, d)
 			}()
 			s.clock.fireTimer(t, 1)
+			if name == "GetNotFound" {
+				// The second timer gives up on the hung home.
+				s.clock.fireTimer(t, 2)
+			}
 			<-done
 			// The attempt ends shortly after the call does.
 			require.Eventually(t, func() bool {
