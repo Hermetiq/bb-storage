@@ -85,12 +85,12 @@ func (bd *memoryMappedBlockDevice) WriteAt(p []byte, off int64) (n int, err erro
 	// is significantly faster than writing via the file handle,
 	// particularly when there are multiple parallel writes.
 
-	// Behave like the unix implementation and ReadAt above.
+	// Reject offsets outside the mapping before accessing it.
 	if off < 0 {
 		return 0, syscall.EINVAL
 	}
 	if off > int64(len(bd.data)) {
-		return 0, io.EOF
+		return 0, io.ErrShortWrite
 	}
 
 	// Install a page fault handler, so that I/O errors against the
@@ -105,6 +105,9 @@ func (bd *memoryMappedBlockDevice) WriteAt(p []byte, off int64) (n int, err erro
 	}()
 
 	n = copy(bd.data[off:], p)
+	if n < len(p) {
+		err = io.ErrShortWrite
+	}
 	return n, err
 }
 

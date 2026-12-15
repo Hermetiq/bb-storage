@@ -30,34 +30,27 @@ func newPreSizedBlockDevice(t *testing.T, sizeBytes int) blockdevice.BlockDevice
 	return bd
 }
 
-// TestWindowsWriteAtOffsetGuards verifies that the WriteAt offset
-// validation mirrors ReadAt: negative offsets return EINVAL, offsets
-// beyond EOF return io.EOF, and writes that overflow the device write
-// only the prefix that fits (matching copy()/ReadAt semantics).
 func TestWindowsWriteAtOffsetGuards(t *testing.T) {
 	bd := newPreSizedBlockDevice(t, 4096)
 	defer bd.Close()
 
-	// Negative offset => EINVAL, mirroring ReadAt.
 	n, err := bd.WriteAt([]byte("x"), -1)
 	require.Equal(t, 0, n)
 	require.ErrorIs(t, err, syscall.EINVAL)
 
-	// Offset strictly beyond EOF => io.EOF, mirroring ReadAt.
-	n, err = bd.WriteAt([]byte("x"), 4097)
-	require.Equal(t, 0, n)
-	require.ErrorIs(t, err, io.EOF)
+	for _, off := range []int64{4096, 4097} {
+		n, err = bd.WriteAt([]byte("x"), off)
+		require.Equal(t, 0, n)
+		require.ErrorIs(t, err, io.ErrShortWrite)
+	}
 
-	// Write at exactly EOF writes nothing; returns (0, nil) like ReadAt.
-	n, err = bd.WriteAt([]byte("x"), 4096)
+	n, err = bd.WriteAt(nil, 4096)
 	require.Equal(t, 0, n)
 	require.NoError(t, err)
 
-	// Partial write: off + len(p) > len(data) writes the prefix that
-	// fits and returns (prefixLen, nil), matching copy()/ReadAt semantics.
 	n, err = bd.WriteAt([]byte("abcdefgh"), 4092)
 	require.Equal(t, 4, n)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, io.ErrShortWrite)
 
 	var tail [8]byte
 	m, err := bd.ReadAt(tail[:], 4092)
