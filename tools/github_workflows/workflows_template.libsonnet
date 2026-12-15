@@ -39,7 +39,16 @@
     },
   ],
 
-  local getJobs(binaries, containers, setupSteps, extraSteps, doUpload, enableCgo) = {
+  // Forks can't push to Buildbarn's container registry, and shouldn't
+  // create releases for every commit on their main branch.
+  local isBuildbarn = "github.repository_owner == 'buildbarn'",
+
+  // Platforms on which a runner builds natively, and runs the tests.
+  local nativePlatforms = ['linux_amd64', 'windows_amd64'],
+
+  // crossPlatforms lists the platforms to build that no runner builds
+  // natively. null cross-compiles all platforms, including Windows.
+  local getJobs(binaries, containers, setupSteps, extraSteps, doUpload, enableCgo, crossPlatforms=null) = {
     build_and_test: {
       strategy: {
         matrix: {
@@ -93,7 +102,11 @@
             std.get(platform, 'testPlatform', platform.name),
             platform.name + if enableCgo then '_cgo' else '',
           ],
-          'if': "matrix.host.cross_compile || matrix.host.platform_name == '%s'" % platform.name,
+          'if': (
+            if crossPlatforms != null && std.member(nativePlatforms, platform.name)
+            then "matrix.host.platform_name == '%s'"
+            else "matrix.host.cross_compile || matrix.host.platform_name == '%s'"
+          ) % platform.name,
         }] + (
           if doUpload
           then std.flattenArrays([
@@ -107,7 +120,7 @@
                   binary,
                   executable,
                 ],
-                'if': 'matrix.host.upload',
+                'if': 'matrix.host.upload && ' + isBuildbarn,
               },
               {
                 name: '%s: upload %s' % [platform.name, binary],
@@ -116,7 +129,7 @@
                   name: '%s.%s' % [binary, platform.name],
                   path: '%s.%s' % [binary, platform.name + platform.extension],
                 },
-                'if': 'matrix.host.upload',
+                'if': 'matrix.host.upload && ' + isBuildbarn,
               },
             ]
             for binary in binaries
@@ -124,6 +137,7 @@
           else []
         )
         for platform in platforms
+        if crossPlatforms == null || std.member(nativePlatforms + crossPlatforms, platform.name)
       ]) + extraSteps + (
         if doUpload
         then (
@@ -134,18 +148,18 @@
               env: {
                 GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}',
               },
-              'if': 'matrix.host.upload',
+              'if': 'matrix.host.upload && ' + isBuildbarn,
             },
             {
               name: 'Clean Bazel cache from previous steps',
               run: 'bazel clean',
-              'if': 'matrix.host.upload',
+              'if': 'matrix.host.upload && ' + isBuildbarn,
             },
           ] + [
             {
               name: 'Push container %s' % container,
               run: 'bazel run --stamp --config=sign //cmd/%s_container_push' % container,
-              'if': 'matrix.host.upload',
+              'if': 'matrix.host.upload && ' + isBuildbarn,
             }
             for container in containers
           ]
@@ -156,6 +170,7 @@
     [if doUpload then 'publish']: {
       'runs-on': 'ubuntu-latest',
       name: 'publish',
+      'if': isBuildbarn,
       needs: ['build_and_test'],
       permissions: {
         attestations: 'write',
@@ -257,16 +272,18 @@
     },
   },
 
-  getWorkflows(binaries, containers, setupSteps=[], extraSteps=[]): {
+  // crossPlatforms limits the platforms that are cross-compiled, to keep
+  // CI fast. By default, all platforms are.
+  getWorkflows(binaries, containers, setupSteps=[], extraSteps=[], crossPlatforms=null): {
     'main.yaml': {
       name: 'main',
       on: { push: { branches: ['main'] } },
-      jobs: getJobs(binaries, containers, setupSteps, extraSteps, true, false),
+      jobs: getJobs(binaries, containers, setupSteps, extraSteps, true, false, crossPlatforms),
     },
     'pull-requests.yaml': {
       name: 'pull-requests',
       on: { pull_request: { branches: ['main'] } },
-      jobs: getJobs(binaries, containers, setupSteps, extraSteps, false, false),
+      jobs: getJobs(binaries, containers, setupSteps, extraSteps, false, false, crossPlatforms),
     },
   },
 }

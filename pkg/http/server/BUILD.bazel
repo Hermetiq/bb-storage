@@ -42,14 +42,6 @@ go_library(
 )
 
 go_test(
-    name = "server_internal_test",
-    srcs = [
-        "sanitize_internal_test.go",
-    ],
-    embed = [":server"],
-)
-
-go_test(
     name = "server_test",
     srcs = [
         "accept_header_authenticator_test.go",
@@ -57,9 +49,10 @@ go_test(
         "deny_authenticator_test.go",
         "oidc_authenticator_test.go",
         "request_headers_authenticator_test.go",
+        "sanitize_internal_test.go",
     ],
+    embed = [":server"],
     deps = [
-        ":server",
         "//internal/mock",
         "//pkg/auth",
         "//pkg/jmespath",

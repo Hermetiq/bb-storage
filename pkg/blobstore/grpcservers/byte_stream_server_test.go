@@ -43,7 +43,8 @@ func TestCompressedReadReturnsFinalSendError(t *testing.T) {
 	params := mock.NewMockCDCParametersFetcher(ctrl)
 	d := digest.MustNewDigest("", remoteexecution.DigestFunction_MD5, "09f7e02f1290be211da707a266f153b3", 5)
 	params.EXPECT().FetchCDCParameters(gomock.Any(), d.GetInstanceName()).Return(
-		&remoteexecution.RepMaxCdcParams{MinChunkSizeBytes: 1 << 20, HorizonSizeBytes: 2 << 20}, nil)
+		&remoteexecution.RepMaxCdcParams{MinChunkSizeBytes: 1 << 20, HorizonSizeBytes: 2 << 20}, nil,
+	)
 	chunks.EXPECT().Get(gomock.Any(), d).Return(chunk.NewChunk([]byte("Hello")), nil)
 
 	server := grpcservers.NewByteStreamServer(chunks, nil, params, nil, nil)

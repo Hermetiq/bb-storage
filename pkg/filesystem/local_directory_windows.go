@@ -609,48 +609,72 @@ func (d *localDirectory) Readlink(name path.Component) (path.Parser, error) {
 }
 
 func (d *localDirectory) Remove(name path.Component) error {
-	return d.remove(name, false)
-}
-
-func (d *localDirectory) remove(name path.Component, afterClearing bool) error {
 	defer runtime.KeepAlive(d)
 
 	var handle windows.Handle
-	if err := ntCreateFile(&handle, windows.DELETE, d.handle, name.String(),
-		windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT); err != nil {
+	err := ntCreateFile(&handle, windows.DELETE, d.handle, name.String(),
+		windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE)
+	isDir := err == syscall.EISDIR
+	if isDir {
+		err = ntCreateFile(&handle, windows.FILE_GENERIC_READ|windows.DELETE, d.handle, name.String(),
+			windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT)
+	}
+	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(handle)
-
+	if isDir {
+		isReparsePoint, _, err := isReparsePointByHandle(handle)
+		if err != nil {
+			return err
+		}
+		if !isReparsePoint {
+			names, err := readdirnames(handle)
+			if err != nil {
+				return err
+			}
+			if len(names) != 0 {
+				return syscall.ENOTEMPTY
+			}
+		}
+	}
 	fileDispInfo := windowsext.FILE_DISPOSITION_INFORMATION_EX{
 		// Do not clear the read-only attribute: it is shared by every hard link.
 		Flags: windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS |
 			windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
 	}
 	var iosb windows.IO_STATUS_BLOCK
-	for delay := time.Millisecond; ; delay *= 2 {
-		err := windows.NtSetInformationFile(handle, &iosb, (*byte)(unsafe.Pointer(&fileDispInfo)),
-			uint32(unsafe.Sizeof(fileDispInfo)), windows.FileDispositionInformationEx)
-		switch err {
-		case nil:
-			return nil
-		case windows.STATUS_DIRECTORY_NOT_EMPTY:
-			// A concurrently deleted child remains visible until its
-			// delete handle closes. Retry the kernel's emptiness check
-			// on the same directory after recursive cleanup. A caller
-			// holding a child open indefinitely must still get an error.
-			if !afterClearing || delay > 64*time.Millisecond {
-				return syscall.ENOTEMPTY
-			}
-			time.Sleep(delay)
-		default:
-			return convertNtStatus(err)
-		}
+	if err := windows.NtSetInformationFile(handle, &iosb, (*byte)(unsafe.Pointer(&fileDispInfo)),
+		uint32(unsafe.Sizeof(fileDispInfo)), windows.FileDispositionInformationEx); err != nil {
+		return convertNtStatus(err)
 	}
+	return nil
 }
 
 func isRemovalComplete(err error) bool {
 	return err == nil || os.IsNotExist(err) || err == windows.STATUS_DELETE_PENDING || err == windows.STATUS_FILE_DELETED
+}
+
+// maximumRemovalRetryDelay is the longest removeEmptied() waits between
+// two attempts. As the delay doubles from one millisecond, it gives up
+// after about one second in total.
+const maximumRemovalRetryDelay = 512 * time.Millisecond
+
+// removeEmptied removes a child whose contents have just been removed.
+//
+// A file that somebody else is removing at the same time counts as
+// removed, but Windows keeps listing it in its directory until the
+// handle through which it is removed is closed. Until then, removing
+// the directory fails, as it doesn't look empty. Give those removals a
+// moment to finish.
+func (d *localDirectory) removeEmptied(name path.Component) error {
+	for delay := time.Millisecond; ; delay *= 2 {
+		err := d.Remove(name)
+		if (err != syscall.ENOTEMPTY && err != windows.ERROR_DIR_NOT_EMPTY) || delay > maximumRemovalRetryDelay {
+			return err
+		}
+		time.Sleep(delay)
+	}
 }
 
 // On NTFS a mount point is a reparse point, so only the link is removed.
@@ -690,7 +714,7 @@ func (d *localDirectory) removeAllChildren(dPath *path.Trace) error {
 			}
 			return util.StatusWrapf(err, "Failed to enter directory %#v", childPath.GetUNIXString())
 		}
-		if err := d.remove(component, true); !isRemovalComplete(err) {
+		if err := d.removeEmptied(component); !isRemovalComplete(err) {
 			return util.StatusWrapf(err, "Failed to remove %#v", childPath.GetUNIXString())
 		}
 	}
@@ -712,7 +736,7 @@ func (d *localDirectory) RemoveAll(name path.Component) error {
 		}
 		return err
 	}
-	if err := d.remove(name, true); !isRemovalComplete(err) {
+	if err := d.removeEmptied(name); !isRemovalComplete(err) {
 		return err
 	}
 	return nil
