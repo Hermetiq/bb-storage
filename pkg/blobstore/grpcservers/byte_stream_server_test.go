@@ -26,6 +26,28 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+type failingReadStream struct {
+	bytestream.ByteStream_ReadServer
+}
+
+func (failingReadStream) Context() context.Context { return context.Background() }
+
+func (failingReadStream) Send(*bytestream.ReadResponse) error {
+	return status.Error(codes.Unavailable, "send failed")
+}
+
+func TestCompressedReadReturnsFinalSendError(t *testing.T) {
+	blobAccess := mock.NewMockBlobAccess(gomock.NewController(t))
+	d := digest.MustNewDigest("", remoteexecution.DigestFunction_MD5, "09f7e02f1290be211da707a266f153b3", 5)
+	blobAccess.EXPECT().Get(gomock.Any(), d).Return(buffer.NewValidatedBufferFromByteSlice([]byte("Hello")))
+	server := grpcservers.NewByteStreamServer(blobAccess, 10)
+	err := server.Read(&bytestream.ReadRequest{
+		ResourceName: "compressed-blobs/zstd/09f7e02f1290be211da707a266f153b3/5",
+		ReadOffset:   1,
+	}, failingReadStream{})
+	testutil.RequireEqualStatus(t, status.Error(codes.Unavailable, "send failed"), err)
+}
+
 func TestByteStreamServer(t *testing.T) {
 	ctrl, ctx := gomock.WithContext(context.Background(), t)
 
@@ -196,6 +218,17 @@ func TestByteStreamServer(t *testing.T) {
 
 		// Compressed data should be smaller than original data.
 		require.Less(t, len(compressedData), len(originalData))
+	})
+
+	t.Run("ReadZSTDCompressionWithLimit", func(t *testing.T) {
+		req, err := client.Read(ctx, &bytestream.ReadRequest{
+			ResourceName: "compressed-blobs/zstd/09f7e02f1290be211da707a266f153b3/5",
+			ReadOffset:   1,
+			ReadLimit:    1,
+		})
+		require.NoError(t, err)
+		_, err = req.Recv()
+		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Read limits are not permitted for compressed blobs"), err)
 	})
 
 	t.Run("ReadZSTDCompressionWithOffset", func(t *testing.T) {
