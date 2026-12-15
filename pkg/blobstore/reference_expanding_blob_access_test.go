@@ -511,6 +511,29 @@ func TestReferenceExpandingBlobAccessPut(t *testing.T) {
 					5),
 				buffer.NewValidatedBufferFromByteSlice([]byte("Hello"))))
 	})
+
+	t.Run("FailureDiscardsBuffer", func(t *testing.T) {
+		// Put() must honor the buffer.Buffer ownership contract by
+		// releasing the buffer before returning, even though it
+		// always rejects the write. For a stream-backed buffer this
+		// means the underlying reader must be closed; a missing
+		// Discard() would leak the reader.
+		blobDigest := digest.MustNewDigest(
+			"instance",
+			remoteexecution.DigestFunction_MD5,
+			"8b1a9953c4611296a827abf8c47804d7",
+			5)
+		reader := mock.NewMockReadCloser(ctrl)
+		reader.EXPECT().Close()
+
+		require.Equal(
+			t,
+			status.Error(codes.InvalidArgument, "The Indirect Content Addressable Storage can only store references, not data"),
+			blobAccess.Put(
+				ctx,
+				blobDigest,
+				buffer.NewCASBufferFromReader(blobDigest, reader, buffer.BackendProvided(buffer.Irreparable(blobDigest)))))
+	})
 }
 
 func TestReferenceExpandingBlobAccessFindMissing(t *testing.T) {
