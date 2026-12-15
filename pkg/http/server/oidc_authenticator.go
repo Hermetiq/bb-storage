@@ -166,25 +166,15 @@ func (a *oidcAuthenticator) getClaimsAndSetCookie(ctx context.Context, token *oa
 	return authenticationMetadata, nil
 }
 
-// sanitizeOriginalRequestURI returns a value that is safe to use as the
-// target of a post-authentication redirect. Only same-host absolute paths
-// are permitted. Scheme-relative request targets such as
-// "//evil.com/phishing" and absolute URLs such as "https://evil.com/" are
-// normalized to "/" to prevent open redirects after a successful login.
+// sanitizeOriginalRequestURI restricts post-login redirects to local paths.
 func sanitizeOriginalRequestURI(originalRequestURI string) string {
-	// Reject anything that does not begin with a single forward slash.
-	// A second character that is '/' or '\' makes the target
-	// scheme-relative: browsers normalize backslashes and resolve
-	// "//evil.com" or "/\evil.com" against the current scheme,
-	// yielding an off-site redirect.
-	if !strings.HasPrefix(originalRequestURI, "/") {
+	// http.Redirect cleans dot segments before sending Location. Exclude
+	// backslashes throughout the path, as browsers treat them as slashes.
+	path, _, _ := strings.Cut(originalRequestURI, "?")
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsRune(path, '\\') {
 		return "/"
 	}
-	if len(originalRequestURI) > 1 && (originalRequestURI[1] == '/' || originalRequestURI[1] == '\\') {
-		return "/"
-	}
-	u, err := url.Parse(originalRequestURI)
-	if err != nil || u.Scheme != "" || u.Host != "" {
+	if _, err := url.ParseRequestURI(originalRequestURI); err != nil {
 		return "/"
 	}
 	return originalRequestURI

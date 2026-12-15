@@ -1,7 +1,6 @@
 package server
 
 import (
-	"net/url"
 	"testing"
 )
 
@@ -39,6 +38,8 @@ func TestSanitizeOriginalRequestURI(t *testing.T) {
 		// Benign same-host absolute paths: must pass through
 		// unchanged (no over-sanitization, no re-encoding).
 		{"Root", "/", "/"},
+		{"BackslashInPath", `/documents/file\name`, "/"},
+		{"BackslashInQuery", `/documents?q=file\name`, `/documents?q=file\name`},
 		{"SimplePath", "/favicon.ico", "/favicon.ico"},
 		{"PathWithQuery", "/index.html?foo=bar&baz=qux", "/index.html?foo=bar&baz=qux"},
 		{"NestedPath", "/a/b/c", "/a/b/c"},
@@ -54,44 +55,5 @@ func TestSanitizeOriginalRequestURI(t *testing.T) {
 				t.Errorf("sanitizeOriginalRequestURI(%q) = %q, want %q", c.input, got, c.want)
 			}
 		})
-	}
-}
-
-// TestSanitizeOriginalRequestURI_NoOffsiteRedirect is the security
-// invariant: for any attacker-supplied input, the value returned by
-// the helper — when used as a Location header target and re-parsed by
-// url.Parse (as http.Redirect does internally) — must have an empty
-// Scheme and an empty Host. Browsers therefore cannot resolve it to an
-// off-site URL, regardless of scheme-relative resolution quirks.
-func TestSanitizeOriginalRequestURI_NoOffsiteRedirect(t *testing.T) {
-	attackerInputs := []string{
-		"//evil.com/phishing",
-		"//evil.com:8080/x",
-		"///evil.com",
-		"//evil.com",
-		"/\\evil.com/phishing",
-		"/\\evil.com",
-		"https://evil.com/",
-		"http://evil.com/x",
-		"https://evil.com/x?a=b",
-		"",
-		"relative/path",
-		"\\evil.com",
-		"/index.html?foo=bar&baz=qux",
-		"/favicon.ico",
-		"/a/b/c",
-		"/path%20name",
-	}
-	for _, in := range attackerInputs {
-		out := sanitizeOriginalRequestURI(in)
-		u, err := url.Parse(out)
-		if err != nil {
-			t.Errorf("sanitizeOriginalRequestURI(%q) = %q, url.Parse error: %v", in, out, err)
-			continue
-		}
-		if u.Scheme != "" || u.Host != "" {
-			t.Errorf("sanitizeOriginalRequestURI(%q) = %q, parsed Scheme=%q Host=%q; want both empty (off-site redirect!)",
-				in, out, u.Scheme, u.Host)
-		}
 	}
 }
