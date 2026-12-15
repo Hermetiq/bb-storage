@@ -79,7 +79,11 @@ type Directory interface {
 	Clonefile(oldName path.Component, newDirectory Directory, newName path.Component) error
 	// Lstat is the equivalent of os.Lstat().
 	Lstat(name path.Component) (FileInfo, error)
-	// Mkdir is the equivalent of os.Mkdir().
+	// Mkdir creates a directory with the requested permissions, subject
+	// to the umask on Unix. On Darwin and FreeBSD, requesting
+	// os.ModeSticky requires search access to the new directory. If
+	// setting the sticky bit fails after creation, Mkdir returns an
+	// error and leaves the directory in place.
 	Mkdir(name path.Component, perm os.FileMode) error
 	// Mknod is the equivalent of unix.Mknod().
 	Mknod(name path.Component, perm os.FileMode, deviceNumber DeviceNumber) error
