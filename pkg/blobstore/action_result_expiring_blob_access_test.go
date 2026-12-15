@@ -122,3 +122,28 @@ func TestActionResultExpiringBlobAccess(t *testing.T) {
 		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Action result with worker completed timestamp 2022-01-04T19:49:46Z expired at 2022-02-06T22:50:55Z"), err)
 	})
 }
+
+func TestActionResultExpiringBlobAccessZeroJitter(t *testing.T) {
+	ctrl, ctx := gomock.WithContext(context.Background(), t)
+	base := mock.NewMockBlobAccess[*remoteexecution.ActionResult](ctrl)
+	clock := mock.NewMockClock(ctrl)
+	completed := time.Date(2022, time.January, 4, 19, 49, 46, 0, time.UTC)
+	const validity = 28 * 24 * time.Hour
+	blobAccess := blobstore.NewActionResultExpiringBlobAccess(base, clock, 10000, completed, validity, 0)
+	d := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "09b6c5db18b5e8db9ca5400c5ced1a0f", 123)
+	result := &remoteexecution.ActionResult{
+		ExecutionMetadata: &remoteexecution.ExecutedActionMetadata{
+			WorkerCompletedTimestamp: timestamppb.New(completed),
+		},
+	}
+	base.EXPECT().Get(ctx, d).Return(result, nil).Times(2)
+
+	clock.EXPECT().Now().Return(completed.Add(validity))
+	actual, err := blobAccess.Get(ctx, d)
+	require.NoError(t, err)
+	testutil.RequireEqualProto(t, result, actual)
+
+	clock.EXPECT().Now().Return(completed.Add(validity + time.Nanosecond))
+	_, err = blobAccess.Get(ctx, d)
+	testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Action result with worker completed timestamp 2022-01-04T19:49:46Z expired at 2022-02-01T19:49:46Z"), err)
+}
