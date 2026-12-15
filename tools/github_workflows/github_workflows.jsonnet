@@ -13,4 +13,6 @@ workflows_template.getWorkflows(
     'partition_ephemeral_disks:partition_ephemeral_disks',
     'sync_jwks_to_configmap:sync_jwks_to_configmap',
   ],
+  // The Hermetiq fork doesn't build the other platforms for now.
+  crossPlatforms=['linux_arm64'],
 )
