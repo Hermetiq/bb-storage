@@ -2,8 +2,6 @@ package grpc_test
 
 import (
 	"context"
-	"net"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -16,165 +14,98 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-const testBlockingServiceName = "test.BlockingService"
-
-type testBlockingServiceServer interface {
-	UnaryCall(ctx context.Context, request *emptypb.Empty) (*emptypb.Empty, error)
+type blockingAuthenticationServer struct {
+	auth_pb.UnimplementedAuthenticationServer
+	started   chan struct{}
+	cancelled chan struct{}
+	release   chan struct{}
 }
 
-func testBlockingUnaryCallHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-	request := &emptypb.Empty{}
-	if err := dec(request); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(testBlockingServiceServer).UnaryCall(ctx, request)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: "/" + testBlockingServiceName + "/UnaryCall",
-	}
-	handler := func(ctx context.Context, req any) (any, error) {
-		return srv.(testBlockingServiceServer).UnaryCall(ctx, req.(*emptypb.Empty))
-	}
-	return interceptor(ctx, request, info, handler)
+func (s *blockingAuthenticationServer) Authenticate(ctx context.Context, _ *auth_pb.AuthenticateRequest) (*auth_pb.AuthenticateResponse, error) {
+	close(s.started)
+	<-ctx.Done()
+	close(s.cancelled)
+	<-s.release
+	return nil, ctx.Err()
 }
 
-var testBlockingServiceDesc = grpc.ServiceDesc{
-	ServiceName: testBlockingServiceName,
-	HandlerType: (*testBlockingServiceServer)(nil),
-	Methods: []grpc.MethodDesc{
-		{MethodName: "UnaryCall", Handler: testBlockingUnaryCallHandler},
-	},
-	Streams:  []grpc.StreamDesc{},
-	Metadata: "test_blocking.proto",
-}
-
-type blockingServiceServer struct {
-	testBlockingServiceServer
-	started        chan struct{}
-	ctxDone        chan struct{}
-	finishReleased chan struct{}
-	finished       chan struct{}
-	startedOnce    sync.Once
-	ctxDoneOnce    sync.Once
-	finishedOnce   sync.Once
-}
-
-func (s *blockingServiceServer) UnaryCall(ctx context.Context, _ *emptypb.Empty) (*emptypb.Empty, error) {
-	s.startedOnce.Do(func() { close(s.started) })
-	select {
-	case <-ctx.Done():
-	case <-time.After(30 * time.Second):
+func TestNonGracefulStopWaitsForHandlers(t *testing.T) {
+	// Unix sockets have a platform-dependent path length limit.
+	t.Chdir(t.TempDir())
+	const socket = "grpc.sock"
+	server := &blockingAuthenticationServer{
+		started:   make(chan struct{}),
+		cancelled: make(chan struct{}),
+		release:   make(chan struct{}),
 	}
-	s.ctxDoneOnce.Do(func() { close(s.ctxDone) })
-	<-s.finishReleased
-	s.finishedOnce.Do(func() { close(s.finished) })
-	return &emptypb.Empty{}, nil
-}
+	release := sync.OnceFunc(func() { close(server.release) })
+	defer release()
 
-func TestNewServersFromConfigurationAndServe_NonGracefulStopWaitsForHandlers(t *testing.T) {
-	listenPath := filepath.Join(t.TempDir(), "test.sock")
-
-	started := make(chan struct{})
-	ctxDone := make(chan struct{})
-	finishReleased := make(chan struct{})
-	handlerFinished := make(chan struct{})
-	dependencyStarted := make(chan struct{})
-
-	server := &blockingServiceServer{
-		started:        started,
-		ctxDone:        ctxDone,
-		finishReleased: finishReleased,
-		finished:       handlerFinished,
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	runLocalDone := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	dependencyStopped := make(chan struct{})
 	go func() {
-		defer close(runLocalDone)
-		program.RunLocal(ctx, func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
-			dependenciesGroup.Go(func(depCtx context.Context, _, _ program.Group) error {
-				<-depCtx.Done()
-				close(dependencyStarted)
+		done <- program.RunLocal(ctx, func(_ context.Context, siblings, dependencies program.Group) error {
+			dependencies.Go(func(ctx context.Context, _, _ program.Group) error {
+				<-ctx.Done()
+				close(dependencyStopped)
 				return nil
 			})
-			err := bb_grpc.NewServersFromConfigurationAndServe(
+			if err := bb_grpc.NewServersFromConfigurationAndServe(
 				[]*configuration.ServerConfiguration{{
-					ListenPaths: []string{listenPath},
+					ListenPaths: []string{socket},
 					AuthenticationPolicy: &configuration.AuthenticationPolicy{
-						Policy: &configuration.AuthenticationPolicy_Allow{
-							Allow: &auth_pb.AuthenticationMetadata{},
-						},
+						Policy: &configuration.AuthenticationPolicy_Allow{Allow: &auth_pb.AuthenticationMetadata{}},
 					},
 				}},
-				func(s grpc.ServiceRegistrar) {
-					s.RegisterService(&testBlockingServiceDesc, server)
-				},
-				siblingsGroup,
-				nil,
-			)
-			require.NoError(t, err)
+				func(s grpc.ServiceRegistrar) { auth_pb.RegisterAuthenticationServer(s, server) },
+				siblings, nil,
+			); err != nil {
+				return err
+			}
+			close(ready)
 			return nil
 		})
 	}()
-
-	require.Eventually(t, func() bool {
-		c, err := net.Dial("unix", listenPath)
-		if err != nil {
-			return false
-		}
-		c.Close()
-		return true
-	}, 5*time.Second, 5*time.Millisecond)
-
-	conn, err := grpc.NewClient(
-		"passthrough:///unix",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", listenPath)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
-	t.Cleanup(func() { conn.Close() })
-
-	clientCtx, clientCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	t.Cleanup(clientCancel)
-	go func() {
-		conn.Invoke(clientCtx, "/"+testBlockingServiceName+"/UnaryCall", &emptypb.Empty{}, &emptypb.Empty{})
-	}()
-
-	require.Eventually(t, func() bool {
-		select {
-		case <-started:
-			return true
-		default:
-			return false
-		}
-	}, 5*time.Second, 5*time.Millisecond)
-
-	cancel()
-
-	<-ctxDone
-
+	deadline := time.After(10 * time.Second)
 	select {
-	case <-dependencyStarted:
-		require.Fail(t, "Dependency teardown began while an RPC handler was still running; Stop() did not wait for handlers")
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("server exited during startup: %v", err)
+	case <-deadline:
+		t.Fatal("server did not start")
+	}
+
+	conn, err := grpc.NewClient("unix:"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	go auth_pb.NewAuthenticationClient(conn).Authenticate(t.Context(), &auth_pb.AuthenticateRequest{})
+	select {
+	case <-server.started:
+	case <-deadline:
+		t.Fatal("handler did not start")
+	}
+	cancel()
+	select {
+	case <-server.cancelled:
+	case <-deadline:
+		t.Fatal("shutdown did not cancel the RPC")
+	}
+	select {
+	case <-dependencyStopped:
+		t.Fatal("dependency stopped while the cancelled handler was still running")
 	case <-time.After(300 * time.Millisecond):
 	}
 
-	close(finishReleased)
-
+	release()
 	select {
-	case <-handlerFinished:
-	case <-dependencyStarted:
-		require.Fail(t, "Dependency teardown began before the RPC handler returned")
+	case err := <-done:
+		require.NoError(t, err)
+	case <-deadline:
+		t.Fatal("shutdown did not complete after the handler returned")
 	}
-	<-dependencyStarted
-	<-runLocalDone
 }
