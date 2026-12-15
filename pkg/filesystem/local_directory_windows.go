@@ -655,6 +655,28 @@ func isRemovalComplete(err error) bool {
 	return err == nil || os.IsNotExist(err) || err == windows.STATUS_DELETE_PENDING || err == windows.STATUS_FILE_DELETED
 }
 
+// maximumRemovalRetryDelay is the longest removeEmptied() waits between
+// two attempts. As the delay doubles from one millisecond, it gives up
+// after about one second in total.
+const maximumRemovalRetryDelay = 512 * time.Millisecond
+
+// removeEmptied removes a child whose contents have just been removed.
+//
+// A file that somebody else is removing at the same time counts as
+// removed, but Windows keeps listing it in its directory until the
+// handle through which it is removed is closed. Until then, removing
+// the directory fails, as it doesn't look empty. Give those removals a
+// moment to finish.
+func (d *localDirectory) removeEmptied(name path.Component) error {
+	for delay := time.Millisecond; ; delay *= 2 {
+		err := d.Remove(name)
+		if (err != syscall.ENOTEMPTY && err != windows.ERROR_DIR_NOT_EMPTY) || delay > maximumRemovalRetryDelay {
+			return err
+		}
+		time.Sleep(delay)
+	}
+}
+
 // On NTFS a mount point is a reparse point, so only the link is removed.
 func (d *localDirectory) RemoveAllChildren() error {
 	return d.removeAllChildren(nil)
@@ -692,7 +714,7 @@ func (d *localDirectory) removeAllChildren(dPath *path.Trace) error {
 			}
 			return util.StatusWrapf(err, "Failed to enter directory %#v", childPath.GetUNIXString())
 		}
-		if err := d.Remove(component); !isRemovalComplete(err) {
+		if err := d.removeEmptied(component); !isRemovalComplete(err) {
 			return util.StatusWrapf(err, "Failed to remove %#v", childPath.GetUNIXString())
 		}
 	}
@@ -714,7 +736,7 @@ func (d *localDirectory) RemoveAll(name path.Component) error {
 		}
 		return err
 	}
-	if err := d.Remove(name); !isRemovalComplete(err) {
+	if err := d.removeEmptied(name); !isRemovalComplete(err) {
 		return err
 	}
 	return nil

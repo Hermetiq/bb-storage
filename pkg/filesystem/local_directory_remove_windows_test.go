@@ -11,6 +11,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/buildbarn/bb-storage/pkg/filesystem"
 	"github.com/buildbarn/bb-storage/pkg/filesystem/path"
@@ -170,6 +171,67 @@ func TestLocalDirectoryWindowsDeletePending(t *testing.T) {
 			})
 		}
 	}
+}
+
+// deferRemoval marks a file for deletion, so that it stays listed in its
+// directory until the returned function is called.
+func deferRemoval(t *testing.T, file string) func() error {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(file)
+	require.NoError(t, err)
+	handle, err := windows.CreateFile(name, windows.DELETE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, 0, 0)
+	require.NoError(t, err)
+	deleteFile := byte(1)
+	var iosb windows.IO_STATUS_BLOCK
+	require.NoError(t, windows.NtSetInformationFile(handle, &iosb, &deleteFile, 1, windows.FileDispositionInformation))
+	return sync.OnceValue(func() error { return windows.CloseHandle(handle) })
+}
+
+func TestLocalDirectoryWindowsWaitsForPendingContents(t *testing.T) {
+	for _, operation := range []string{"RemoveAll", "RemoveAllChildren"} {
+		t.Run(operation, func(t *testing.T) {
+			// Somebody else is removing a file in the directory, and
+			// finishes while the directory is being removed.
+			root := t.TempDir()
+			child := filepath.Join(root, "child")
+			require.NoError(t, os.Mkdir(child, 0o700))
+			file := filepath.Join(child, "file")
+			require.NoError(t, os.WriteFile(file, nil, 0o600))
+			d := openRemovalDirectory(t, root)
+			finishRemoval := deferRemoval(t, file)
+			timer := time.AfterFunc(50*time.Millisecond, func() { finishRemoval() })
+			defer timer.Stop()
+
+			if operation == "RemoveAll" {
+				require.NoError(t, d.RemoveAll(path.MustNewComponent("child")))
+			} else {
+				require.NoError(t, d.RemoveAllChildren())
+			}
+			require.NoError(t, finishRemoval())
+			remaining, err := os.ReadDir(root)
+			require.NoError(t, err)
+			require.Empty(t, remaining)
+		})
+	}
+}
+
+func TestLocalDirectoryWindowsGivesUpOnPendingContents(t *testing.T) {
+	// The other removal never finishes, so the directory can't be
+	// removed. This must be reported, instead of waiting forever.
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	require.NoError(t, os.Mkdir(child, 0o700))
+	file := filepath.Join(child, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	d := openRemovalDirectory(t, root)
+	finishRemoval := deferRemoval(t, file)
+	defer finishRemoval()
+
+	require.ErrorIs(t, d.RemoveAll(path.MustNewComponent("child")), syscall.ENOTEMPTY)
+	require.NoError(t, finishRemoval())
+	require.NoError(t, d.RemoveAll(path.MustNewComponent("child")))
 }
 
 func TestLocalDirectoryEnterWindowsLinks(t *testing.T) {
