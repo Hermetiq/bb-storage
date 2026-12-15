@@ -2,6 +2,7 @@ package configuration_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
@@ -31,53 +32,33 @@ func TestACBlobAccessCreatorActionResultExpiring(t *testing.T) {
 	nestedCreator := &stubNestedBlobAccessCreator{
 		backend: blobstore.NewErrorBlobAccess(status.Error(codes.Internal, "stub backend")),
 	}
-	validMinimumTimestamp := &timestamppb.Timestamp{Seconds: 1641325785}
-	validMinimumValidity := &durationpb.Duration{Seconds: 28 * 24 * 3600}
-
-	t.Run("ZeroJitterRejected", func(t *testing.T) {
-		config := &pb.BlobAccessConfiguration{
-			Backend: &pb.BlobAccessConfiguration_ActionResultExpiring{
-				ActionResultExpiring: &pb.ActionResultExpiringBlobAccessConfiguration{
-					Backend:               &pb.BlobAccessConfiguration{},
-					MinimumTimestamp:      validMinimumTimestamp,
-					MinimumValidity:       validMinimumValidity,
-					MaximumValidityJitter: &durationpb.Duration{Seconds: 0},
+	for _, tc := range []struct {
+		name   string
+		jitter time.Duration
+	}{
+		{"ZeroJitter", 0},
+		{"NegativeJitter", -time.Second},
+		{"PositiveJitter", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &pb.BlobAccessConfiguration{
+				Backend: &pb.BlobAccessConfiguration_ActionResultExpiring{
+					ActionResultExpiring: &pb.ActionResultExpiringBlobAccessConfiguration{
+						Backend:               &pb.BlobAccessConfiguration{},
+						MinimumTimestamp:      &timestamppb.Timestamp{Seconds: 1641325785},
+						MinimumValidity:       durationpb.New(28 * 24 * time.Hour),
+						MaximumValidityJitter: durationpb.New(tc.jitter),
+					},
 				},
-			},
-		}
-		_, _, err := creator.NewCustomBlobAccess(nil, config, nestedCreator)
-		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Maximum validity jitter must be positive"), err)
-	})
-
-	t.Run("NegativeJitterRejected", func(t *testing.T) {
-		config := &pb.BlobAccessConfiguration{
-			Backend: &pb.BlobAccessConfiguration_ActionResultExpiring{
-				ActionResultExpiring: &pb.ActionResultExpiringBlobAccessConfiguration{
-					Backend:               &pb.BlobAccessConfiguration{},
-					MinimumTimestamp:      validMinimumTimestamp,
-					MinimumValidity:       validMinimumValidity,
-					MaximumValidityJitter: &durationpb.Duration{Seconds: -1},
-				},
-			},
-		}
-		_, _, err := creator.NewCustomBlobAccess(nil, config, nestedCreator)
-		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Maximum validity jitter must be positive"), err)
-	})
-
-	t.Run("PositiveJitterAccepted", func(t *testing.T) {
-		config := &pb.BlobAccessConfiguration{
-			Backend: &pb.BlobAccessConfiguration_ActionResultExpiring{
-				ActionResultExpiring: &pb.ActionResultExpiringBlobAccessConfiguration{
-					Backend:               &pb.BlobAccessConfiguration{},
-					MinimumTimestamp:      validMinimumTimestamp,
-					MinimumValidity:       validMinimumValidity,
-					MaximumValidityJitter: &durationpb.Duration{Seconds: 28 * 24 * 3600},
-				},
-			},
-		}
-		info, backendType, err := creator.NewCustomBlobAccess(nil, config, nestedCreator)
-		require.NoError(t, err)
-		require.Equal(t, "action_result_expiring", backendType)
-		require.NotNil(t, info.BlobAccess)
-	})
+			}
+			info, backendType, err := creator.NewCustomBlobAccess(nil, config, nestedCreator)
+			if tc.jitter < 0 {
+				testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Maximum validity jitter cannot be negative"), err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "action_result_expiring", backendType)
+			require.NotNil(t, info.BlobAccess)
+		})
+	}
 }
