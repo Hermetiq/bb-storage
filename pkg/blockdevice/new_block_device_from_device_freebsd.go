@@ -39,7 +39,12 @@ func NewBlockDeviceFromDevice(path string) (BlockDevice, int, int64, error) {
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to obtain media size of device node %#v", path)
 	}
 
-	bd, err := newMemoryMappedBlockDevice(fd, int(deviceSizeBytes))
+	sizeBytes, err := intFromInt64Size(deviceSizeBytes)
+	if err != nil {
+		unix.Close(fd)
+		return nil, 0, 0, util.StatusWrapf(err, "Failed to memory map device node %#v", path)
+	}
+	bd, err := newMemoryMappedBlockDevice(fd, sizeBytes)
 	if err != nil {
 		unix.Close(fd)
 		return nil, 0, 0, err

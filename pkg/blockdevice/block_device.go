@@ -2,7 +2,11 @@ package blockdevice
 
 import (
 	"io"
+	"math"
 	"os"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // BlockDevice is an interface for interacting with a block device like
@@ -32,3 +36,27 @@ type BlockDevice interface {
 }
 
 var _ BlockDevice = (*os.File)(nil)
+
+// A mapping's byte length must fit in a Go slice on this architecture.
+func intFromInt64Size(sizeBytes int64) (int, error) {
+	if sizeBytes < 0 || sizeBytes > int64(math.MaxInt) {
+		return 0, status.Errorf(codes.FailedPrecondition, "Size of %d bytes cannot be memory mapped on this platform", sizeBytes)
+	}
+	return int(sizeBytes), nil
+}
+
+// Round the file size up to whole sectors without overflowing the mapping length.
+func roundedFileSize(minimumSizeBytes, sectorSizeBytes int) (int, error) {
+	if minimumSizeBytes < 0 {
+		return 0, status.Errorf(codes.FailedPrecondition, "Negative block device size: %d bytes", minimumSizeBytes)
+	}
+	remainder := minimumSizeBytes % sectorSizeBytes
+	if remainder == 0 {
+		return minimumSizeBytes, nil
+	}
+	padding := sectorSizeBytes - remainder
+	if minimumSizeBytes > math.MaxInt-padding {
+		return 0, status.Errorf(codes.FailedPrecondition, "Size of %d bytes rounded to %d-byte sectors cannot be memory mapped on this platform", minimumSizeBytes, sectorSizeBytes)
+	}
+	return minimumSizeBytes + padding, nil
+}
