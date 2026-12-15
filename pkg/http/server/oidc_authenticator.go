@@ -166,6 +166,20 @@ func (a *oidcAuthenticator) getClaimsAndSetCookie(ctx context.Context, token *oa
 	return authenticationMetadata, nil
 }
 
+// sanitizeOriginalRequestURI restricts post-login redirects to local paths.
+func sanitizeOriginalRequestURI(originalRequestURI string) string {
+	// http.Redirect cleans dot segments before sending Location. Exclude
+	// backslashes throughout the path, as browsers treat them as slashes.
+	path, _, _ := strings.Cut(originalRequestURI, "?")
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsRune(path, '\\') {
+		return "/"
+	}
+	if _, err := url.ParseRequestURI(originalRequestURI); err != nil {
+		return "/"
+	}
+	return originalRequestURI
+}
+
 func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request) (*auth.AuthenticationMetadata, error) {
 	ctx := context.WithValue(r.Context(), oauth2.HTTPClient, a.httpClient)
 	if r.URL.Path == a.redirectURLPath {
@@ -207,7 +221,7 @@ func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request)
 		if _, err := a.getClaimsAndSetCookie(ctx, token, time.Minute, w); err != nil {
 			return nil, err
 		}
-		http.Redirect(w, r, authenticating.OriginalRequestUri, http.StatusSeeOther)
+		http.Redirect(w, r, sanitizeOriginalRequestURI(authenticating.OriginalRequestUri), http.StatusSeeOther)
 		return nil, nil
 	}
 
@@ -259,7 +273,7 @@ func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request)
 		SessionState: &oidc.CookieValue_Authenticating_{
 			Authenticating: &oidc.CookieValue_Authenticating{
 				StateVerifier:      stateVerifier[:],
-				OriginalRequestUri: r.URL.RequestURI(),
+				OriginalRequestUri: sanitizeOriginalRequestURI(r.URL.RequestURI()),
 				CodeVerifier:       codeVerifier[:],
 			},
 		},
