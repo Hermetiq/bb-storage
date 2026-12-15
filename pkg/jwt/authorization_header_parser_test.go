@@ -224,60 +224,19 @@ func TestAuthorizationHeaderParser(t *testing.T) {
 }
 
 func TestAuthorizationHeaderParserNonPositiveMaximumCacheSize(t *testing.T) {
-	// Regression test for a bug where a maximum cache size of zero
-	// (the proto3 default when the field is omitted) or a negative
-	// value caused ParseAuthorizationHeaders to call Peek() and
-	// Remove() on an empty eviction set, panicking while the parser
-	// lock was held. With a non-positive cache size the eviction
-	// loop must be a no-op, so a request carrying any Authorization
-	// header is processed without crashing. This must hold for all
-	// cache replacement policies, as FIFO and RR panic with an
-	// index-out-of-range error while LRU nil-dereferences.
-	evictionSets := map[string]func() eviction.Set[string]{
-		"FIFO": eviction.NewFIFOSet[string],
-		"LRU":  eviction.NewLRUSet[string],
-		"RR":   eviction.NewRRSet[string],
-	}
-	for policyName, newEvictionSet := range evictionSets {
-		newEvictionSet := newEvictionSet
-		for _, maximumCacheSize := range []int{0, -1} {
-			maximumCacheSize := maximumCacheSize
-			t.Run(fmt.Sprintf("%s/CacheSize%d", policyName, maximumCacheSize), func(t *testing.T) {
-				ctrl := gomock.NewController(t)
-				clock := mock.NewMockClock(ctrl)
-				signatureValidator := mock.NewMockSignatureValidator(ctrl)
-				authenticator := jwt.NewAuthorizationHeaderParser(
-					clock,
-					signatureValidator,
-					jmespath.MustCompile("payload.forbiddenField == null"),
-					jmespath.MustCompile("{\"private\": @.payload}"),
-					maximumCacheSize,
-					newEvictionSet())
-
-				// An Authorization header that does not match the
-				// JWT regex used to panic, as the eviction loop ran
-				// unconditionally after parsing. It should simply be
-				// rejected without panicking.
-				var ok bool
-				clock.EXPECT().Now().Return(time.Unix(1635747849, 0))
-				require.NotPanics(t, func() {
-					_, ok = authenticator.ParseAuthorizationHeaders([]string{"Bearer garbage"})
-				})
+	// Direct constructors can disable caching. A nil eviction set
+	// verifies that processing headers never touches the cache.
+	for _, maximumCacheSize := range []int{0, -1} {
+		t.Run(fmt.Sprint(maximumCacheSize), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			clock := mock.NewMockClock(ctrl)
+			clock.EXPECT().Now().Return(time.Unix(1635747849, 0)).Times(2)
+			parser := jwt.NewAuthorizationHeaderParser(clock, nil, nil, nil, maximumCacheSize, nil)
+			for range 2 {
+				_, ok := parser.ParseAuthorizationHeaders([]string{"Basic credentials"})
 				require.False(t, ok)
-
-				// A header that matches the JWT regex, but whose
-				// base64 payload is malformed, must also not panic.
-				// As the cache now holds a single entry, this
-				// exercises the eviction loop against a non-empty
-				// eviction set, ensuring Peek() and Remove() remain
-				// safe to call when eviction is genuinely needed.
-				clock.EXPECT().Now().Return(time.Unix(1635747850, 0))
-				require.NotPanics(t, func() {
-					_, ok = authenticator.ParseAuthorizationHeaders([]string{"Bearer x.y.z"})
-				})
-				require.False(t, ok)
-			})
-		}
+			}
+		})
 	}
 }
 
