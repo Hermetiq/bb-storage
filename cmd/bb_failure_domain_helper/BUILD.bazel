@@ -1,0 +1,21 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "bb_failure_domain_helper_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/buildbarn/bb-storage/cmd/bb_failure_domain_helper",
+    visibility = ["//visibility:private"],
+)
+
+go_binary(
+    name = "bb_failure_domain_helper",
+    embed = [":bb_failure_domain_helper_lib"],
+    pure = "on",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "bb_failure_domain_helper_test",
+    srcs = ["main_test.go"],
+    embed = [":bb_failure_domain_helper_lib"],
+)

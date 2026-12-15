@@ -1,0 +1,585 @@
+package sharding
+
+import (
+	"context"
+	"encoding/binary"
+	"log"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"github.com/buildbarn/bb-storage/pkg/blobstore"
+	"github.com/buildbarn/bb-storage/pkg/clock"
+	"github.com/buildbarn/bb-storage/pkg/digest"
+	"github.com/buildbarn/bb-storage/pkg/util"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+var (
+	replicatedShardingPrometheusMetrics sync.Once
+
+	replicatedShardingPuts = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "buildbarn",
+			Subsystem: "blobstore",
+			Name:      "sharding_puts_total",
+			Help:      "Number of Put() calls on replicated sharding, by how many of the item's two homes stored the value.",
+		},
+		[]string{"storage_type", "outcome"})
+	replicatedShardingAttempts = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "buildbarn",
+			Subsystem: "blobstore",
+			Name:      "sharding_attempts_total",
+			Help:      "Number of calls replicated sharding made to one shard, by result.",
+		},
+		[]string{"storage_type", "backend", "result"})
+	replicatedShardingGetFallthroughs = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "buildbarn",
+			Subsystem: "blobstore",
+			Name:      "sharding_get_fallthroughs_total",
+			Help:      "Number of Get() calls on replicated sharding that also asked the item's other home, by why.",
+		},
+		[]string{"storage_type", "reason"})
+	replicatedShardingAsymmetric = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "buildbarn",
+			Subsystem: "blobstore",
+			Name:      "sharding_asymmetric_total",
+			Help:      "Number of items for which one home reported the item present and the other reported it missing.",
+		},
+		[]string{"storage_type", "operation"})
+)
+
+// ReplicationPolicy describes how replicated sharding treats one type
+// of store. The store's BlobAccessCreator supplies it.
+type ReplicationPolicy struct {
+	// ReadBothHomes makes Get() ask both of an item's homes in
+	// parallel, and prefer the preferred home's value. It is meant
+	// for stores that don't answer FindMissing(), such as the Action
+	// Cache, where reading one home would leave the other's gaps
+	// unfound. Other stores read one home and fall through to the
+	// other.
+	ReadBothHomes bool
+}
+
+type attemptMetrics struct {
+	ok        prometheus.Counter
+	notFound  prometheus.Counter
+	failed    prometheus.Counter
+	timedOut  prometheus.Counter
+	cancelled prometheus.Counter
+}
+
+func (m *attemptMetrics) observe(err error) {
+	switch {
+	case err == nil:
+		m.ok.Inc()
+	case status.Code(err) == codes.NotFound:
+		m.notFound.Inc()
+	case status.Code(err) == codes.Canceled || status.Code(err) == codes.DeadlineExceeded:
+		m.cancelled.Inc()
+	default:
+		m.failed.Inc()
+	}
+}
+
+type replicatedShardingBlobAccess[T any] struct {
+	backends       []ShardBackend[T]
+	selector       ReplicaSelector
+	policy         ReplicationPolicy
+	clock          clock.Clock
+	backendTimeout time.Duration
+
+	getCapabilitiesRound atomic.Uint64
+
+	attemptMetrics          []attemptMetrics
+	putsBoth                prometheus.Counter
+	putsOne                 prometheus.Counter
+	putsNone                prometheus.Counter
+	getFallthroughsNotFound prometheus.Counter
+	getFallthroughsError    prometheus.Counter
+	getFallthroughsTimeout  prometheus.Counter
+	asymmetricFindMissing   prometheus.Counter
+	asymmetricGet           prometheus.Counter
+}
+
+// NewReplicatedShardingBlobAccess creates a BlobAccess that stores
+// every item on two shards, its homes, chosen by a ReplicaSelector,
+// and keeps working while one of them is down.
+//
+// Clients keep no record of failed shards between calls. Each call
+// tries an item's homes afresh. backendTimeout is how long to wait on
+// one home before also asking the other (Get), or before giving up on
+// it once every other call has answered (Put, FindMissing, and Get on
+// stores that read both homes). A slow home is never given up on while
+// nothing else has answered, so a call that is slow on both homes
+// waits, up to the caller's deadline, as it would without replication.
+func NewReplicatedShardingBlobAccess[T any](backends []ShardBackend[T], selector ReplicaSelector, policy ReplicationPolicy, clock clock.Clock, backendTimeout time.Duration, storageTypeName string) blobstore.BlobAccess[T] {
+	replicatedShardingPrometheusMetrics.Do(func() {
+		prometheus.MustRegister(replicatedShardingPuts)
+		prometheus.MustRegister(replicatedShardingAttempts)
+		prometheus.MustRegister(replicatedShardingGetFallthroughs)
+		prometheus.MustRegister(replicatedShardingAsymmetric)
+	})
+
+	ba := &replicatedShardingBlobAccess[T]{
+		backends:       backends,
+		selector:       selector,
+		policy:         policy,
+		clock:          clock,
+		backendTimeout: backendTimeout,
+
+		attemptMetrics: make([]attemptMetrics, 0, len(backends)),
+
+		putsBoth: replicatedShardingPuts.WithLabelValues(storageTypeName, "both"),
+		putsOne:  replicatedShardingPuts.WithLabelValues(storageTypeName, "one"),
+		putsNone: replicatedShardingPuts.WithLabelValues(storageTypeName, "none"),
+
+		getFallthroughsNotFound: replicatedShardingGetFallthroughs.WithLabelValues(storageTypeName, "not_found"),
+		getFallthroughsError:    replicatedShardingGetFallthroughs.WithLabelValues(storageTypeName, "error"),
+		getFallthroughsTimeout:  replicatedShardingGetFallthroughs.WithLabelValues(storageTypeName, "timeout"),
+
+		asymmetricFindMissing: replicatedShardingAsymmetric.WithLabelValues(storageTypeName, "find_missing"),
+		asymmetricGet:         replicatedShardingAsymmetric.WithLabelValues(storageTypeName, "get"),
+	}
+	for _, backend := range backends {
+		ba.attemptMetrics = append(ba.attemptMetrics, attemptMetrics{
+			ok:        replicatedShardingAttempts.WithLabelValues(storageTypeName, backend.Key, "ok"),
+			notFound:  replicatedShardingAttempts.WithLabelValues(storageTypeName, backend.Key, "not_found"),
+			failed:    replicatedShardingAttempts.WithLabelValues(storageTypeName, backend.Key, "error"),
+			timedOut:  replicatedShardingAttempts.WithLabelValues(storageTypeName, backend.Key, "timeout"),
+			cancelled: replicatedShardingAttempts.WithLabelValues(storageTypeName, backend.Key, "cancelled"),
+		})
+	}
+	return ba
+}
+
+// getHomes returns an item's two homes, preferred home first. Which
+// home is preferred comes from hash bits that placement doesn't use,
+// so that reads split evenly over the two homes and neither is a
+// primary.
+func (ba *replicatedShardingBlobAccess[T]) getHomes(blobDigest digest.Digest) (int, int) {
+	hb := blobDigest.GetHashBytes()
+	first, second := ba.selector.GetHomes(binary.BigEndian.Uint64(hb[:8]))
+	if len(hb) >= 16 && binary.BigEndian.Uint64(hb[8:16])&1 != 0 {
+		return second, first
+	}
+	return first, second
+}
+
+func (ba *replicatedShardingBlobAccess[T]) wrapError(index int, err error) error {
+	return util.StatusWrapf(err, "Shard %s", ba.backends[index].Key)
+}
+
+func (ba *replicatedShardingBlobAccess[T]) newTimeoutError(index int) error {
+	ba.attemptMetrics[index].timedOut.Inc()
+	return ba.wrapError(index, status.Errorf(codes.Unavailable, "No response within %s, while other shards responded", ba.backendTimeout))
+}
+
+// combineErrors picks the error to return when no home could serve a
+// call. A non-infrastructure error, such as PermissionDenied or the
+// caller's cancellation, is returned as is. If every failure was an
+// infrastructure error, the result is Unavailable.
+func combineErrors(errs []error) error {
+	for _, err := range errs {
+		if !util.IsInfrastructureError(err) {
+			return err
+		}
+	}
+	messages := make([]string, 0, len(errs))
+	for _, err := range errs {
+		messages = append(messages, status.Convert(err).Message())
+	}
+	return status.Error(codes.Unavailable, strings.Join(messages, "; "))
+}
+
+type getResult[T any] struct {
+	index int
+	value T
+	err   error
+}
+
+func (ba *replicatedShardingBlobAccess[T]) startGet(ctx context.Context, index int, blobDigest digest.Digest, results chan<- getResult[T]) {
+	go func() {
+		value, err := ba.backends[index].Backend.Get(ctx, blobDigest)
+		ba.attemptMetrics[index].observe(err)
+		if err != nil {
+			err = ba.wrapError(index, err)
+		}
+		results <- getResult[T]{index: index, value: value, err: err}
+	}()
+}
+
+func (ba *replicatedShardingBlobAccess[T]) Get(ctx context.Context, blobDigest digest.Digest) (T, error) {
+	if ba.policy.ReadBothHomes {
+		return ba.getFromBothHomes(ctx, blobDigest)
+	}
+	return ba.getFromOneHome(ctx, blobDigest)
+}
+
+// getFromOneHome asks the preferred home, and the other home when the
+// preferred home says NotFound, fails with an infrastructure error, or
+// hasn't answered within backendTimeout. In the last case the first
+// request keeps running, and whichever home has the item first wins.
+func (ba *replicatedShardingBlobAccess[T]) getFromOneHome(ctx context.Context, blobDigest digest.Digest) (T, error) {
+	var zero T
+	preferred, other := ba.getHomes(blobDigest)
+	ctxWithCancel, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make(chan getResult[T], 2)
+	ba.startGet(ctxWithCancel, preferred, blobDigest, results)
+	timer, timerChannel := ba.clock.NewTimer(ba.backendTimeout)
+	defer timer.Stop()
+
+	pending, askedOther := 1, false
+	var notFoundErr error
+	var errs []error
+	for pending > 0 {
+		select {
+		case result := <-results:
+			pending--
+			if result.err == nil {
+				if notFoundErr != nil {
+					// The other home lacks the item.
+					ba.asymmetricGet.Inc()
+				}
+				return result.value, nil
+			}
+			if status.Code(result.err) == codes.NotFound {
+				if notFoundErr == nil {
+					notFoundErr = result.err
+				}
+				if !askedOther {
+					ba.getFallthroughsNotFound.Inc()
+				}
+			} else if util.IsInfrastructureError(result.err) {
+				errs = append(errs, result.err)
+				if !askedOther {
+					ba.getFallthroughsError.Inc()
+				}
+			} else {
+				// The caller's cancellation, or an error
+				// the other home would return as well.
+				return zero, result.err
+			}
+			if !askedOther {
+				askedOther = true
+				ba.startGet(ctxWithCancel, other, blobDigest, results)
+				pending++
+			}
+		case <-timerChannel:
+			timerChannel = nil
+			if !askedOther {
+				askedOther = true
+				ba.getFallthroughsTimeout.Inc()
+				ba.startGet(ctxWithCancel, other, blobDigest, results)
+				pending++
+			}
+		}
+	}
+	// Neither home had the item. A home that answered NotFound
+	// counts for more than one that couldn't be reached.
+	if notFoundErr != nil {
+		return zero, notFoundErr
+	}
+	return zero, combineErrors(errs)
+}
+
+// getFromBothHomes asks both homes in parallel and returns the
+// preferred home's value if it has one. A home that still hasn't
+// answered backendTimeout after the other did is given up on.
+func (ba *replicatedShardingBlobAccess[T]) getFromBothHomes(ctx context.Context, blobDigest digest.Digest) (T, error) {
+	var zero T
+	preferred, other := ba.getHomes(blobDigest)
+	ctxWithCancel, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make(chan getResult[T], 2)
+	ba.startGet(ctxWithCancel, preferred, blobDigest, results)
+	ba.startGet(ctxWithCancel, other, blobDigest, results)
+
+	var byIndex [2]*getResult[T]
+	slot := func(index int) int {
+		if index == preferred {
+			return 0
+		}
+		return 1
+	}
+	first := <-results
+	byIndex[slot(first.index)] = &first
+	timer, timerChannel := ba.clock.NewTimer(ba.backendTimeout)
+	select {
+	case second := <-results:
+		timer.Stop()
+		byIndex[slot(second.index)] = &second
+	case <-timerChannel:
+		missing := preferred
+		if first.index == preferred {
+			missing = other
+		}
+		byIndex[slot(missing)] = &getResult[T]{index: missing, err: ba.newTimeoutError(missing)}
+	}
+
+	for _, result := range byIndex {
+		if result.err == nil {
+			if r := byIndex[1-slot(result.index)]; status.Code(r.err) == codes.NotFound {
+				ba.asymmetricGet.Inc()
+			}
+			return result.value, nil
+		}
+	}
+	errs := []error{byIndex[0].err, byIndex[1].err}
+	for _, err := range errs {
+		if code := status.Code(err); code != codes.NotFound && !util.IsInfrastructureError(err) {
+			return zero, err
+		}
+	}
+	for _, err := range errs {
+		if status.Code(err) == codes.NotFound {
+			return zero, err
+		}
+	}
+	return zero, combineErrors(errs)
+}
+
+func (ba *replicatedShardingBlobAccess[T]) Put(ctx context.Context, blobDigest digest.Digest, value T) error {
+	first, second := ba.selector.GetHomes(binary.BigEndian.Uint64(blobDigest.GetHashBytes()[:8]))
+	homes := [2]int{first, second}
+
+	type putResult struct {
+		slot int
+		err  error
+	}
+	results := make(chan putResult, 2)
+	var cancels [2]context.CancelFunc
+	for slot, index := range homes {
+		ctxWithCancel, cancel := context.WithCancel(ctx)
+		cancels[slot] = cancel
+		defer cancel()
+		go func() {
+			err := ba.backends[index].Backend.Put(ctxWithCancel, blobDigest, value)
+			ba.attemptMetrics[index].observe(err)
+			if err != nil {
+				err = ba.wrapError(index, err)
+			}
+			results <- putResult{slot: slot, err: err}
+		}()
+	}
+
+	var errs [2]error
+	r := <-results
+	errs[r.slot] = r.err
+	if r.err == nil {
+		// One home has stored the value. Wait for the other,
+		// but only for so long.
+		timer, timerChannel := ba.clock.NewTimer(ba.backendTimeout)
+		select {
+		case r2 := <-results:
+			timer.Stop()
+			errs[r2.slot] = r2.err
+		case <-timerChannel:
+			cancels[1-r.slot]()
+			errs[1-r.slot] = ba.newTimeoutError(homes[1-r.slot])
+		}
+	} else {
+		// The other home is the only one left that can store
+		// the value. Wait for it, up to the caller's deadline.
+		r2 := <-results
+		errs[r2.slot] = r2.err
+	}
+
+	switch {
+	case errs[0] == nil && errs[1] == nil:
+		ba.putsBoth.Inc()
+		return nil
+	case errs[0] == nil || errs[1] == nil:
+		// A degraded write: the item has one copy until the
+		// missed home receives it.
+		ba.putsOne.Inc()
+		return nil
+	default:
+		ba.putsNone.Inc()
+		return combineErrors(errs[:])
+	}
+}
+
+type findMissingResult struct {
+	index   int
+	missing digest.Set
+	err     error
+}
+
+// FindMissing sends every digest to both of its homes, one call per
+// shard, and decides each digest from the two answers:
+//
+//   - present if either home reports it present;
+//   - missing if both homes report it missing, or one does and the
+//     other's call failed;
+//   - unresolved if both homes' calls failed.
+//
+// The call fails only if a digest is unresolved. A shard's call that
+// is still running backendTimeout after every other call returned is
+// given up on, and counts as failed.
+func (ba *replicatedShardingBlobAccess[T]) FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error) {
+	if digests.Empty() {
+		return digest.EmptySet, nil
+	}
+
+	items := digests.Items()
+	homes := make([][2]int, 0, len(items))
+	digestsPerBackend := make([]digest.SetBuilder, 0, len(ba.backends))
+	for range ba.backends {
+		digestsPerBackend = append(digestsPerBackend, digest.NewSetBuilder(2*len(items)/len(ba.backends)+1))
+	}
+	for _, blobDigest := range items {
+		first, second := ba.selector.GetHomes(binary.BigEndian.Uint64(blobDigest.GetHashBytes()[:8]))
+		homes = append(homes, [2]int{first, second})
+		digestsPerBackend[first].Add(blobDigest)
+		digestsPerBackend[second].Add(blobDigest)
+	}
+
+	ctxWithCancel, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan findMissingResult, len(ba.backends))
+	outstanding, total := 0, 0
+	for index, builder := range digestsPerBackend {
+		if builder.Length() == 0 {
+			continue
+		}
+		backendDigests := builder.Build()
+		outstanding++
+		total++
+		go func() {
+			missing, err := ba.backends[index].Backend.FindMissing(ctxWithCancel, backendDigests)
+			ba.attemptMetrics[index].observe(err)
+			if err != nil {
+				err = ba.wrapError(index, err)
+			}
+			results <- findMissingResult{index: index, missing: missing, err: err}
+		}()
+	}
+
+	answers := make([]*findMissingResult, len(ba.backends))
+	var timer clock.Timer
+	var timerChannel <-chan time.Time
+	for outstanding > 0 {
+		if outstanding == 1 && total > 1 && timerChannel == nil {
+			timer, timerChannel = ba.clock.NewTimer(ba.backendTimeout)
+		}
+		select {
+		case result := <-results:
+			outstanding--
+			answers[result.index] = &result
+		case <-timerChannel:
+			// Give up on the one call that is left. Its
+			// goroutine still completes into the buffered
+			// channel, which is discarded.
+			for index, builder := range digestsPerBackend {
+				if builder.Length() > 0 && answers[index] == nil {
+					answers[index] = &findMissingResult{index: index, err: ba.newTimeoutError(index)}
+				}
+			}
+			outstanding = 0
+		}
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+
+	missingPerBackend := make([]map[digest.Digest]struct{}, len(ba.backends))
+	for index, answer := range answers {
+		if answer != nil && answer.err == nil {
+			m := make(map[digest.Digest]struct{}, answer.missing.Length())
+			for _, d := range answer.missing.Items() {
+				m[d] = struct{}{}
+			}
+			missingPerBackend[index] = m
+		}
+	}
+
+	missing := digest.NewSetBuilder(0)
+	var unresolvedErrs []error
+	for i, blobDigest := range items {
+		answered, present := 0, 0
+		for _, index := range homes[i] {
+			if m := missingPerBackend[index]; m != nil {
+				answered++
+				if _, ok := m[blobDigest]; !ok {
+					present++
+				}
+			}
+		}
+		switch {
+		case present > 0:
+			if answered == 2 && present == 1 {
+				ba.asymmetricFindMissing.Inc()
+			}
+		case answered > 0:
+			missing.Add(blobDigest)
+		default:
+			unresolvedErrs = append(unresolvedErrs, answers[homes[i][0]].err, answers[homes[i][1]].err)
+		}
+	}
+	if len(unresolvedErrs) > 0 {
+		return digest.EmptySet, combineErrors(unresolvedErrs)
+	}
+	return missing.Build(), nil
+}
+
+// Prefetch asks each digest's preferred home only. It is best effort:
+// errors other than the caller's cancellation are logged, not
+// returned.
+func (ba *replicatedShardingBlobAccess[T]) Prefetch(ctx context.Context, digests digest.Set) error {
+	digestsPerBackend := make([]digest.SetBuilder, 0, len(ba.backends))
+	for range ba.backends {
+		digestsPerBackend = append(digestsPerBackend, digest.NewSetBuilder(digests.Length()/len(ba.backends)+1))
+	}
+	for _, blobDigest := range digests.Items() {
+		preferred, _ := ba.getHomes(blobDigest)
+		digestsPerBackend[preferred].Add(blobDigest)
+	}
+
+	var wg sync.WaitGroup
+	for index, builder := range digestsPerBackend {
+		if builder.Length() == 0 {
+			continue
+		}
+		backendDigests := builder.Build()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := ba.backends[index].Backend.Prefetch(ctx, backendDigests); err != nil && ctx.Err() == nil {
+				log.Printf("Shard %s: Prefetch failed: %s", ba.backends[index].Key, err)
+			}
+		}()
+	}
+	wg.Wait()
+	return util.StatusFromContext(ctx)
+}
+
+// GetCapabilities spreads requests over the shards, as plain sharding
+// does, and tries the next shard on an infrastructure error.
+func (ba *replicatedShardingBlobAccess[T]) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
+	index := ba.selector.GetShard(ba.getCapabilitiesRound.Add(1))
+	capabilities, err := ba.backends[index].Backend.GetCapabilities(ctx, instanceName)
+	if err == nil || !util.IsInfrastructureError(err) {
+		if err != nil {
+			return nil, ba.wrapError(index, err)
+		}
+		return capabilities, nil
+	}
+	next := (index + 1) % len(ba.backends)
+	capabilities, err2 := ba.backends[next].Backend.GetCapabilities(ctx, instanceName)
+	if err2 != nil {
+		return nil, combineErrors([]error{ba.wrapError(index, err), ba.wrapError(next, err2)})
+	}
+	return capabilities, nil
+}

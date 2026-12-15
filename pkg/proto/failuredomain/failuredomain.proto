@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package buildbarn.failuredomain;
+
+import "google/protobuf/empty.proto";
+
+option go_package = "github.com/buildbarn/bb-storage/pkg/proto/failuredomain";
+
+// Hermetiq fork: reports which failure domain a storage server is in,
+// and the failure domains it has heard from the other storage servers
+// of the same sharded storage.
+//
+// Clients that store two copies of every item use it to place the
+// copies in different domains. Because every server also reports its
+// peers' domains, a client that starts while one server is down still
+// learns that server's domain, and places items exactly as clients
+// that started earlier.
+service FailureDomain {
+  rpc GetFailureDomains(google.protobuf.Empty)
+      returns (GetFailureDomainsResponse);
+}
+
+message GetFailureDomainsResponse {
+  // This server's own failure domain. Empty if it has none.
+  string failure_domain = 1;
+
+  // Failure domains this server has heard from its peers, by the
+  // peers' shard keys. Peers that haven't answered yet are absent.
+  map<string, string> peer_failure_domains = 2;
+}

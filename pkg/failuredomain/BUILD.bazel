@@ -1,0 +1,33 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "failuredomain",
+    srcs = [
+        "peer_tracker.go",
+        "server.go",
+    ],
+    importpath = "github.com/buildbarn/bb-storage/pkg/failuredomain",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/clock",
+        "//pkg/program",
+        "//pkg/proto/failuredomain",
+        "@com_github_prometheus_client_golang//prometheus",
+        "@org_golang_google_protobuf//types/known/emptypb",
+    ],
+)
+
+go_test(
+    name = "failuredomain_test",
+    srcs = ["peer_tracker_test.go"],
+    deps = [
+        ":failuredomain",
+        "//pkg/clock",
+        "//pkg/proto/failuredomain",
+        "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//types/known/emptypb",
+    ],
+)

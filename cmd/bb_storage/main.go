@@ -15,10 +15,13 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/builder"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/cas"
+	"github.com/buildbarn/bb-storage/pkg/clock"
+	"github.com/buildbarn/bb-storage/pkg/failuredomain"
 	"github.com/buildbarn/bb-storage/pkg/global"
 	bb_grpc "github.com/buildbarn/bb-storage/pkg/grpc"
 	"github.com/buildbarn/bb-storage/pkg/program"
 	"github.com/buildbarn/bb-storage/pkg/proto/configuration/bb_storage"
+	failuredomain_pb "github.com/buildbarn/bb-storage/pkg/proto/failuredomain"
 	"github.com/buildbarn/bb-storage/pkg/proto/fsac"
 	"github.com/buildbarn/bb-storage/pkg/proto/icas"
 	"github.com/buildbarn/bb-storage/pkg/proto/iscc"
@@ -222,9 +225,36 @@ func main() {
 			capabilitiesProviders = append(capabilitiesProviders, buildQueue)
 		}
 
+		// Hermetiq fork: report this server's failure domain, and the
+		// domains its peers report, so that clients storing two
+		// copies of every item can place them in different domains.
+		var failureDomainServer failuredomain_pb.FailureDomainServer
+		if configuration.FailureDomain != "" || configuration.Peers != nil {
+			var peerTracker *failuredomain.PeerTracker
+			if peersConfiguration := configuration.Peers; peersConfiguration != nil {
+				peers := map[string]failuredomain_pb.FailureDomainClient{}
+				for key, clientConfiguration := range peersConfiguration.Shards {
+					if key == peersConfiguration.Self {
+						continue
+					}
+					client, err := grpcClientFactory.NewClientFromConfiguration(clientConfiguration, dependenciesGroup)
+					if err != nil {
+						return util.StatusWrapf(err, "Failed to create client for peer %#v", key)
+					}
+					peers[key] = failuredomain_pb.NewFailureDomainClient(client)
+				}
+				peerTracker = failuredomain.NewPeerTracker(peers, clock.SystemClock, failuredomain.CallTimeout)
+				siblingsGroup.Go(peerTracker.Run)
+			}
+			failureDomainServer = failuredomain.NewServer(configuration.FailureDomain, peerTracker)
+		}
+
 		if err := bb_grpc.NewServersFromConfigurationAndServe(
 			configuration.GrpcServers,
 			func(s grpc.ServiceRegistrar) {
+				if failureDomainServer != nil {
+					failuredomain_pb.RegisterFailureDomainServer(s, failureDomainServer)
+				}
 				if authorizedChunkStorage != nil {
 					contentAddressableStorageServer := grpcservers.NewContentAddressableStorageServer(
 						authorizedChunkStorage,

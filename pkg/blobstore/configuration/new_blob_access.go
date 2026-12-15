@@ -96,8 +96,10 @@ func (nc *simpleNestedBlobAccessCreator[T]) newNestedBlobAccessBare(configuratio
 		backends := make([]sharding.ShardBackend[T], 0, len(backend.Sharding.Shards))
 		shards := make([]sharding.Shard, 0, len(backend.Sharding.Shards))
 		keys := make([]string, 0, len(backend.Sharding.Shards))
+		failureDomainConfigurations := make([]*pb.FailureDomainSourceConfiguration, 0, len(backend.Sharding.Shards))
 		var combinedDigestKeyFormat *digest.KeyFormat
 		for key, shard := range backend.Sharding.Shards {
+			failureDomainConfigurations = append(failureDomainConfigurations, shard.FailureDomain)
 			backend, err := nc.NewNestedBlobAccess(shard.Backend, creator)
 			if err != nil {
 				return BlobAccessInfo[T]{}, "", err
@@ -121,6 +123,63 @@ func (nc *simpleNestedBlobAccessCreator[T]) newNestedBlobAccessBare(configuratio
 		}
 		if combinedDigestKeyFormat == nil {
 			return BlobAccessInfo[T]{}, "", status.Errorf(codes.InvalidArgument, "Cannot create sharding blob access without any backends")
+		}
+		if replicationConfiguration := backend.Sharding.Replication; replicationConfiguration != nil {
+			policyProvider, ok := any(creator).(ReplicationPolicyProvider)
+			if !ok {
+				return BlobAccessInfo[T]{}, "", status.Errorf(codes.InvalidArgument, "Storage type %s does not support replication", creator.GetStorageTypeName())
+			}
+			backendTimeout := replicationConfiguration.BackendTimeout
+			if err := backendTimeout.CheckValid(); err != nil {
+				return BlobAccessInfo[T]{}, "", util.StatusWrapWithCode(err, codes.InvalidArgument, "Invalid replication backend timeout")
+			}
+			if backendTimeout.AsDuration() <= 0 {
+				return BlobAccessInfo[T]{}, "", status.Error(codes.InvalidArgument, "Replication backend timeout must be positive")
+			}
+			// Shards whose failure domain is fixed get it at
+			// once. Shards whose storage server must be asked
+			// are a domain of their own until it answers.
+			failureDomains := make([]string, 0, len(shards))
+			failureDomainSources := make([]sharding.FailureDomainSource, 0, len(shards))
+			askShards := false
+			for index, failureDomainConfiguration := range failureDomainConfigurations {
+				name, source, err := newFailureDomainSourceFromConfiguration(failureDomainConfiguration, policyProvider.GetGRPCClientFactory(), nc.terminationGroup)
+				if err != nil {
+					return BlobAccessInfo[T]{}, "", util.StatusWrapf(err, "Shard %#v", keys[index])
+				}
+				failureDomains = append(failureDomains, name)
+				if source == nil && name != "" {
+					source = sharding.NewFixedFailureDomainSource(name)
+				} else if source != nil {
+					askShards = true
+				}
+				failureDomainSources = append(failureDomainSources, source)
+			}
+			replicaSelector, err := sharding.NewRendezvousReplicaSelector(shards, failureDomains)
+			if err != nil {
+				return BlobAccessInfo[T]{}, "", status.Errorf(codes.InvalidArgument, "Could not create rendezvous replica selector: %s", err)
+			}
+			blobAccess := sharding.NewReplicatedShardingBlobAccess(
+				backends,
+				replicaSelector,
+				policyProvider.GetReplicationPolicy(),
+				clock.SystemClock,
+				backendTimeout.AsDuration(),
+				creator.GetStorageTypeName(),
+			)
+			discovery := sharding.NewFailureDomainDiscovery(keys, failureDomainSources, replicaSelector, clock.SystemClock, backendTimeout.AsDuration(), creator.GetStorageTypeName())
+			if askShards {
+				// Ask the storage servers in the background,
+				// and let calls wait for the first answers.
+				nc.terminationGroup.Go(discovery.Run)
+				blobAccess = sharding.NewReadyWaitingBlobAccess(blobAccess, discovery)
+			} else {
+				discovery.Refresh(context.Background())
+			}
+			return BlobAccessInfo[T]{
+				BlobAccess:      blobAccess,
+				DigestKeyFormat: *combinedDigestKeyFormat,
+			}, "replicated_sharding", nil
 		}
 		shardSelector, err := sharding.NewRendezvousShardSelector(shards)
 		if err != nil {

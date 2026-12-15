@@ -110,6 +110,33 @@ message ApplicationConfiguration {
   // ByteStream server, and enables ZSTD compression for ByteStream
   // operations where the server supports it.
   buildbarn.configuration.zstd.PoolConfiguration zstd_pool = 21;
+
+  // Hermetiq fork: this storage server's failure domain, such as the
+  // zone of the node it runs on. It is reported to clients through the
+  // FailureDomain service, so that clients storing two copies of every
+  // item can place them in different domains. Empty: no domain.
+  //
+  // Field numbers from 1000 onward are reserved for the Hermetiq fork,
+  // so that future upstream fields can't collide with them.
+  string failure_domain = 1001;
+
+  // Hermetiq fork: the other storage servers of the same sharded
+  // storage. This server asks each of them for its failure domain, and
+  // reports what it heard through the FailureDomain service, so that a
+  // client that starts while a server is down still learns that
+  // server's domain from its peers. Unset: no peer reports.
+  StoragePeersConfiguration peers = 1002;
+}
+
+// Hermetiq fork: the storage servers of one sharded storage.
+message StoragePeersConfiguration {
+  // This server's own shard key, as the clients' sharding configuration
+  // names it.
+  string self = 1;
+
+  // Every shard of the sharded storage by key, with the gRPC client
+  // configuration to reach it. The entry for 'self' is ignored.
+  map<string, buildbarn.configuration.grpc.ClientConfiguration> shards = 2;
 }
 
 // Storage configuration for a content addressable storage.

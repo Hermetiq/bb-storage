@@ -6,6 +6,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore/coder"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/completenesschecking"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcclients"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/sharding"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/cas"
 	"github.com/buildbarn/bb-storage/pkg/clock"
@@ -139,4 +140,16 @@ func (bac *acBlobAccessCreator) WrapTopLevelBlobAccess(blobAccess blobstore.Blob
 		clock.SystemClock,
 		bac.maximumMessageSizeBytes,
 	)
+}
+
+// GetReplicationPolicy implements ReplicationPolicyProvider.
+// The Action Cache has no FindMissing(), so reads ask both homes to find
+// gaps.
+func (acBlobAccessCreator) GetReplicationPolicy() sharding.ReplicationPolicy {
+	return sharding.ReplicationPolicy{ReadBothHomes: true}
+}
+
+// GetGRPCClientFactory implements ReplicationPolicyProvider.
+func (bac *acBlobAccessCreator) GetGRPCClientFactory() grpc.ClientFactory {
+	return bac.grpcClientFactory
 }

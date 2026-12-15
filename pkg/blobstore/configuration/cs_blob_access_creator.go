@@ -13,6 +13,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcclients"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/local"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/referenceexpanding"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/sharding"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/cloud/aws"
 	"github.com/buildbarn/bb-storage/pkg/cloud/gcp"
@@ -159,4 +160,16 @@ func (bac *csBlobAccessCreator) NewCustomBlobAccess(terminationGroup program.Gro
 
 func (csBlobAccessCreator) WrapTopLevelBlobAccess(blobAccess blobstore.BlobAccess[*chunk.Chunk]) blobstore.BlobAccess[*chunk.Chunk] {
 	return blobAccess
+}
+
+// GetReplicationPolicy implements ReplicationPolicyProvider.
+// CAS chunks are looked up with FindMissing(), so reading one home is
+// enough: lookups find the other home's gaps.
+func (csBlobAccessCreator) GetReplicationPolicy() sharding.ReplicationPolicy {
+	return sharding.ReplicationPolicy{ReadBothHomes: false}
+}
+
+// GetGRPCClientFactory implements ReplicationPolicyProvider.
+func (bac *csBlobAccessCreator) GetGRPCClientFactory() grpc.ClientFactory {
+	return bac.grpcClientFactory
 }

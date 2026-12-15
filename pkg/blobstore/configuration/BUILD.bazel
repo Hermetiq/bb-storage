@@ -15,6 +15,7 @@ go_library(
         "iscc_blob_access_creator.go",
         "new_blob_access.go",
         "new_blob_replicator.go",
+        "new_failure_domain.go",
         "proto_blob_access_creator.go",
         "proto_blob_replicator_creator.go",
     ],
@@ -50,6 +51,7 @@ go_library(
         "//pkg/lossymap",
         "//pkg/program",
         "//pkg/proto/configuration/blobstore",
+        "//pkg/proto/failuredomain",
         "//pkg/proto/fsac",
         "//pkg/proto/icas",
         "//pkg/proto/iscc",
@@ -68,6 +70,7 @@ go_test(
     name = "configuration_test",
     srcs = [
         "ac_blob_access_creator_test.go",
+        "new_blob_access_replication_test.go",
         "new_blob_access_test.go",
     ],
     deps = [
