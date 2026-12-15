@@ -4,13 +4,17 @@
 package filesystem_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/buildbarn/bb-storage/pkg/filesystem"
 	"github.com/buildbarn/bb-storage/pkg/filesystem/path"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
 )
 
 func TestLocalDirectorySymlinkWindowsRelative(t *testing.T) {
@@ -148,4 +152,75 @@ func TestLocalDirectoryNewLocalDirectoryDriveRelativePath(t *testing.T) {
 	require.NoError(t, d.Close())
 
 	require.NoError(t, os.Chdir(originalWd))
+}
+
+// getProcessHandleCount returns the number of open handles held by the
+// current process. It uses NtQueryInformationProcess with the
+// ProcessHandleCount information class.
+func getProcessHandleCount(t *testing.T) uint32 {
+	var count uint32
+	err := windows.NtQueryInformationProcess(
+		windows.CurrentProcess(),
+		windows.ProcessHandleCount,
+		unsafe.Pointer(&count),
+		uint32(unsafe.Sizeof(count)),
+		nil)
+	require.NoError(t, err)
+	return count
+}
+
+// Regression test for a handle leak in Mkdir: previously,
+// `defer windows.CloseHandle(handle)` was registered before ntCreateFile
+// assigned the handle, so the deferred call always closed the zero
+// (invalid) handle and the real directory handle was leaked on every
+// successful call.
+func TestLocalDirectoryMkdirDoesNotLeakHandles(t *testing.T) {
+	const iterations = 1000
+
+	d := openTmpDir(t)
+	defer d.Close()
+
+	startCount := getProcessHandleCount(t)
+
+	for i := 0; i < iterations; i++ {
+		require.NoError(t, d.Mkdir(path.MustNewComponent(fmt.Sprintf("dir_%d", i)), 0o777))
+	}
+
+	endCount := getProcessHandleCount(t)
+
+	require.Less(t, int(endCount)-int(startCount), iterations/10,
+		"Mkdir leaked directory handles")
+}
+
+// Regression test for a handle leak in Remove: previously,
+// `defer windows.CloseHandle(handle)` was only registered after the
+// reparse-point and ENOTEMPTY checks, so removing a non-empty directory
+// leaked the handle opened for it.
+func TestLocalDirectoryRemoveNotEmptyDoesNotLeakHandles(t *testing.T) {
+	const iterations = 1000
+
+	d := openTmpDir(t)
+	defer d.Close()
+
+	for i := 0; i < iterations; i++ {
+		name := fmt.Sprintf("dir_%d", i)
+		require.NoError(t, d.Mkdir(path.MustNewComponent(name), 0o777))
+		subdir, err := d.EnterDirectory(path.MustNewComponent(name))
+		require.NoError(t, err)
+		f, err := subdir.OpenWrite(path.MustNewComponent("file"), filesystem.CreateExcl(0o666))
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		require.NoError(t, subdir.Close())
+	}
+
+	startCount := getProcessHandleCount(t)
+
+	for i := 0; i < iterations; i++ {
+		require.Equal(t, syscall.ENOTEMPTY, d.Remove(path.MustNewComponent(fmt.Sprintf("dir_%d", i))))
+	}
+
+	endCount := getProcessHandleCount(t)
+
+	require.Less(t, int(endCount)-int(startCount), iterations/10,
+		"Remove leaked directory handles")
 }
