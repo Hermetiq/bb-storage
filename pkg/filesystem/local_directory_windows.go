@@ -609,46 +609,44 @@ func (d *localDirectory) Readlink(name path.Component) (path.Parser, error) {
 }
 
 func (d *localDirectory) Remove(name path.Component) error {
+	return d.remove(name, false)
+}
+
+func (d *localDirectory) remove(name path.Component, afterClearing bool) error {
 	defer runtime.KeepAlive(d)
 
 	var handle windows.Handle
-	err := ntCreateFile(&handle, windows.DELETE, d.handle, name.String(),
-		windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE)
-	isDir := err == syscall.EISDIR
-	if isDir {
-		err = ntCreateFile(&handle, windows.FILE_GENERIC_READ|windows.DELETE, d.handle, name.String(),
-			windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT)
-	}
-	if err != nil {
+	if err := ntCreateFile(&handle, windows.DELETE, d.handle, name.String(),
+		windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT); err != nil {
 		return err
 	}
 	defer windows.CloseHandle(handle)
-	if isDir {
-		isReparsePoint, _, err := isReparsePointByHandle(handle)
-		if err != nil {
-			return err
-		}
-		if !isReparsePoint {
-			names, err := readdirnames(handle)
-			if err != nil {
-				return err
-			}
-			if len(names) != 0 {
-				return syscall.ENOTEMPTY
-			}
-		}
-	}
+
 	fileDispInfo := windowsext.FILE_DISPOSITION_INFORMATION_EX{
 		// Do not clear the read-only attribute: it is shared by every hard link.
 		Flags: windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS |
 			windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
 	}
 	var iosb windows.IO_STATUS_BLOCK
-	if err := windows.NtSetInformationFile(handle, &iosb, (*byte)(unsafe.Pointer(&fileDispInfo)),
-		uint32(unsafe.Sizeof(fileDispInfo)), windows.FileDispositionInformationEx); err != nil {
-		return convertNtStatus(err)
+	for delay := time.Millisecond; ; delay *= 2 {
+		err := windows.NtSetInformationFile(handle, &iosb, (*byte)(unsafe.Pointer(&fileDispInfo)),
+			uint32(unsafe.Sizeof(fileDispInfo)), windows.FileDispositionInformationEx)
+		switch err {
+		case nil:
+			return nil
+		case windows.STATUS_DIRECTORY_NOT_EMPTY:
+			// A concurrently deleted child remains visible until its
+			// delete handle closes. Retry the kernel's emptiness check
+			// on the same directory after recursive cleanup. A caller
+			// holding a child open indefinitely must still get an error.
+			if !afterClearing || delay > 64*time.Millisecond {
+				return syscall.ENOTEMPTY
+			}
+			time.Sleep(delay)
+		default:
+			return convertNtStatus(err)
+		}
 	}
-	return nil
 }
 
 func isRemovalComplete(err error) bool {
@@ -692,7 +690,7 @@ func (d *localDirectory) removeAllChildren(dPath *path.Trace) error {
 			}
 			return util.StatusWrapf(err, "Failed to enter directory %#v", childPath.GetUNIXString())
 		}
-		if err := d.Remove(component); !isRemovalComplete(err) {
+		if err := d.remove(component, true); !isRemovalComplete(err) {
 			return util.StatusWrapf(err, "Failed to remove %#v", childPath.GetUNIXString())
 		}
 	}
@@ -714,7 +712,7 @@ func (d *localDirectory) RemoveAll(name path.Component) error {
 		}
 		return err
 	}
-	if err := d.Remove(name); !isRemovalComplete(err) {
+	if err := d.remove(name, true); !isRemovalComplete(err) {
 		return err
 	}
 	return nil
