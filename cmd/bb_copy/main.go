@@ -4,8 +4,9 @@ import (
 	"context"
 	"os"
 
+	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	blobstore_configuration "github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
-	"github.com/buildbarn/bb-storage/pkg/blobstore/replication"
+	"github.com/buildbarn/bb-storage/pkg/cas"
 	"github.com/buildbarn/bb-storage/pkg/digest"
 	"github.com/buildbarn/bb-storage/pkg/grpc"
 	"github.com/buildbarn/bb-storage/pkg/program"
@@ -39,44 +40,47 @@ func main() {
 			return util.StatusWrapf(err, "Failed to read configuration from %s", os.Args[1])
 		}
 
+		if configuration.TraversalConcurrency <= 0 {
+			return status.Errorf(codes.InvalidArgument, "traversal_concurrency must be > 0, got %d", configuration.TraversalConcurrency)
+		}
+
 		grpcClientFactory := grpc.NewBaseClientFactory(grpc.BaseClientDialer, nil, nil, nil)
 
-		blobAccessCreator := blobstore_configuration.NewCASBlobAccessCreator(
-			grpcClientFactory,
-			int(configuration.MaximumMessageSizeBytes))
-		source, err := blobstore_configuration.NewBlobAccessFromConfiguration(
-			dependenciesGroup,
-			configuration.Source,
-			blobAccessCreator)
+		source, err := blobstore_configuration.NewCASFromConfiguration(dependenciesGroup, configuration.Source, grpcClientFactory, int(configuration.MaximumMessageSizeBytes))
 		if err != nil {
 			return util.StatusWrap(err, "Failed to create source")
 		}
-		sink, err := blobstore_configuration.NewBlobAccessFromConfiguration(
-			dependenciesGroup,
-			configuration.Sink,
-			blobAccessCreator)
+
+		sink, err := blobstore_configuration.NewCASFromConfiguration(dependenciesGroup, configuration.Sink, grpcClientFactory, int(configuration.MaximumMessageSizeBytes))
 		if err != nil {
 			return util.StatusWrap(err, "Failed to create sink")
 		}
-		replicator, err := blobstore_configuration.NewBlobReplicatorFromConfiguration(
-			dependenciesGroup,
-			configuration.Replicator,
-			source.BlobAccess,
-			sink,
-			blobstore_configuration.NewCASBlobReplicatorCreator(grpcClientFactory),
-		)
-		if err != nil {
-			return util.StatusWrap(err, "Failed to create replicator")
-		}
-		nestedReplicator := replication.NewNestedBlobReplicator(
-			replicator,
-			sink.DigestKeyFormat,
-			int(configuration.MaximumMessageSizeBytes))
 
 		instanceName, err := digest.NewInstanceName(configuration.InstanceName)
 		if err != nil {
 			return util.StatusWrap(err, "Invalid instance name")
 		}
+
+		replicator := cas.NewReplicator(
+			cas.NewReaderPutter(sink.ChunkStorage, sink.ChunkMappingStorage),
+			source.ChunkBytesReader,
+			source.ChunkMappingStorage,
+			source.ChunkMappingFetcher,
+			source.CDCParametersFetcher,
+			sink.ChunkStorage,
+			sink.ChunkMappingStorage,
+			sink.CDCParametersFetcher,
+			instanceName,
+		)
+		nestedReplicator := cas.NewNestedBlobReplicator(
+			replicator,
+			int(configuration.MaximumMessageSizeBytes),
+			cas.NewMessageReader[remoteexecution.Action](source.ReadInfo, int(configuration.MaximumMessageSizeBytes)),
+			cas.NewMessageReader[remoteexecution.Directory](source.ReadInfo, int(configuration.MaximumMessageSizeBytes)),
+			cas.NewStorageBackedStreamReader(source.ReadInfo),
+			sink.DigestKeyFormat,
+		)
+
 		digestFunction, err := instanceName.GetDigestFunction(configuration.DigestFunction, 0)
 		if err != nil {
 			return util.StatusWrap(err, "Invalid digest function")
@@ -95,7 +99,7 @@ func main() {
 			if err != nil {
 				return util.StatusWrapf(err, "Invalid blob digest at index %d", i)
 			}
-			if err := replicator.ReplicateMultiple(ctx, blobDigest.ToSingletonSet()); err != nil {
+			if err := replicator.Replicate(ctx, blobDigest.ToSingletonSet()); err != nil {
 				return util.StatusWrapf(err, "Failed to schedule replication of blob with digest %#v", blobDigest.String())
 			}
 		}

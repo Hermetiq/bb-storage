@@ -35,7 +35,7 @@ go_module_name=$($go list -m)
 
 # Go dependencies
 find bazel-bin/ -path "*${go_module_name}*" -name '*.pb.go' -delete || true
-bazel build $(bazel query --output=label 'kind("go_proto_library", //...)') || true
+bazel build --output_groups=go_generated_srcs --remote_download_regex='.*\.pb\.go$' $(bazel query --output=label 'kind("go_proto_library", //...)') || true
 find bazel-bin/ -path "*${go_module_name}*" -name '*.pb.go' | while read f; do
   cat "$f" > $(echo "$f" | sed -e "s|.*/${go_module_name}/||")
 done
@@ -45,7 +45,10 @@ $go mod tidy || true
 
 # Gazelle
 find . -name '*.pb.go' -delete
-rm -f $(find . -name '*.proto' | sed -e 's/[^/]*$/BUILD.bazel/')
+for f in $(find . -name '*.proto' | sed -e 's/[^/]*$/BUILD.bazel/'); do
+  grep '# gazelle:' "$f" > "$f.tmp" || true
+  mv "$f.tmp" "$f"
+done
 $gazelle
 
 # bzlmod
@@ -54,23 +57,30 @@ bazel mod tidy
 # Go
 $gofumpt -w -extra "$(pwd)"
 
-# Protobuf
-find . -name '*.proto' -exec "$clang_format" -i {} +
+# C++ and Protobuf
+# C++ sources use .cc; headers use .h.
+find . \( -name '*.proto' -o -name '*.cc' -o -name '*.h' \) -exec "$clang_format" -i {} +
 
 # Generated .pb.go files
 find bazel-bin/ -path "*${go_module_name}*" -name '*.pb.go' -delete || true
-bazel build --output_groups=go_generated_srcs $(bazel query --output=label 'kind("go_proto_library", //...)')
+bazel build --output_groups=go_generated_srcs --remote_download_regex='.*\.pb\.go$' $(bazel query --output=label 'kind("go_proto_library", //...)')
 find bazel-bin/ -path "*${go_module_name}*" -name '*.pb.go' | while read f; do
   cat $f > $(echo $f | sed -e "s|.*/${go_module_name}/||")
 done
 
-# Files embedded into Go binaries
+# Files embedded into Go binaries. Only build patterns that correspond
+# to generated files. Patterns may also refer to files or directories
+# that are checked in, for which no target exists.
 if git grep -q '^[[:space:]]*//go:embed '; then
-  bazel build $(git grep '^[[:space:]]*//go:embed ' | sed -e 's|\(.*\)/.*//go:embed |//\1:|; s|"||g; s| .*||' | sort -u)
+  embed_patterns="set($(git grep '^[[:space:]]*//go:embed ' | sed -e 's|\(.*\)/.*//go:embed |//\1:|; s|"||g; s| .*||' | sort -u | tr '\n' ' '))"
+  embed_targets=$(bazel query --keep_going --output=label "$embed_patterns except kind('source file', $embed_patterns)" 2>/dev/null || true)
+  if [ -n "$embed_targets" ]; then
+    bazel build $embed_targets
+  fi
   git grep '^[[:space:]]*//go:embed ' | sed -e 's|\(.*\)/.*//go:embed |\1/|' | while read o; do
     if [ -e "bazel-bin/$o" ]; then
       rm -rf "$o"
-      cp -r "bazel-bin/$o" "$o"
+      cp -RL "bazel-bin/$o" "$o"
       find "$o" -type f -exec chmod -x {} +
     fi
   done

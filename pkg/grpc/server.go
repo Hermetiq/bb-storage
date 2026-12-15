@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 
@@ -9,7 +10,7 @@ import (
 	configuration "github.com/buildbarn/bb-storage/pkg/proto/configuration/grpc"
 	grpcpb "github.com/buildbarn/bb-storage/pkg/proto/configuration/grpc"
 	"github.com/buildbarn/bb-storage/pkg/util"
-	"github.com/grpc-ecosystem/go-grpc-prometheus"
+	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,7 +19,6 @@ import (
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -28,7 +28,16 @@ func init() {
 	// Add Prometheus timing metrics.
 	grpc_prometheus.EnableHandlingTimeHistogram(
 		grpc_prometheus.WithHistogramBuckets(
-			util.DecimalExponentialBuckets(-3, 6, 2)))
+			util.DecimalExponentialBuckets(-3, 6, 2),
+		),
+	)
+}
+
+type serverRelayConfigWithGrpcClient struct {
+	// config is never nil.
+	config *grpcpb.ServerRelayConfiguration
+	// grpcClient is a client created according to config.Endpoint.
+	grpcClient grpc.ClientConnInterface
 }
 
 // NewServersFromConfigurationAndServe creates a series of gRPC servers
@@ -67,6 +76,12 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 			grpc.ChainUnaryInterceptor(unaryInterceptors...),
 			grpc.ChainStreamInterceptor(streamInterceptors...),
 			grpc.StatsHandler(otelgrpc.NewServerHandler()),
+			// Even when not stopping gracefully, wait for
+			// handlers of cancelled RPCs to return. This
+			// ensures that dependencies of the server
+			// (e.g., storage backends) are not terminated
+			// while RPCs are still accessing them.
+			grpc.WaitForHandlers(true),
 		}
 
 		// Enable TLS transport credentials if provided.
@@ -147,6 +162,25 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 			}))
 		}
 
+		relayConfigWithGrpcClients := make([]serverRelayConfigWithGrpcClient, len(configuration.Relays))
+		for relayIdx, relay := range configuration.Relays {
+			grpcClient, err := grpcClientFactory.NewClientFromConfiguration(relay.Endpoint, group)
+			if err != nil {
+				return util.StatusWrapf(err, "Failed to create relay RPC client %d", relayIdx+1)
+			}
+			relayConfigWithGrpcClients[relayIdx] = serverRelayConfigWithGrpcClient{
+				config:     relay,
+				grpcClient: grpcClient,
+			}
+		}
+		if len(configuration.Relays) != 0 {
+			handler, err := newRoutingStreamHandlerFromConfiguration(relayConfigWithGrpcClients)
+			if err != nil {
+				return err
+			}
+			serverOptions = append(serverOptions, grpc.UnknownServiceHandler(handler))
+		}
+
 		// Create server.
 		s := grpc.NewServer(serverOptions...)
 		stopFunc := s.Stop
@@ -162,15 +196,17 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 
 		// Enable default services.
 		grpc_prometheus.Register(s)
-		reflection.Register(s)
+		if err := registerReflectionServer(context.Background(), s, relayConfigWithGrpcClients); err != nil {
+			return util.StatusWrap(err, "Failed to create reflection service")
+		}
 		h := health.NewServer()
 		grpc_health_v1.RegisterHealthServer(s, h)
 		// TODO: Construct an API for the caller to indicate
 		// when it is healthy and set this.
 		h.SetServingStatus(configuration.HealthCheckService, grpc_health_v1.HealthCheckResponse_SERVING)
 
-		if len(configuration.ListenAddresses)+len(configuration.ListenPaths) == 0 {
-			return status.Error(codes.InvalidArgument, "GRPC server configured without any listen addresses or paths")
+		if len(configuration.ListenAddresses) == 0 && len(configuration.ListenPaths) == 0 && len(configuration.ListenFileDescriptors) == 0 && len(configuration.ListenLaunchdSocketNames) == 0 {
+			return status.Error(codes.InvalidArgument, "GRPC server configured without any listen addresses, paths, file descriptors or launchd socket names")
 		}
 
 		// TCP sockets.
@@ -205,6 +241,65 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 				return nil
 			})
 		}
+
+		// Listening sockets inherited from the parent process (socket activation).
+		for _, fd := range configuration.ListenFileDescriptors {
+			sock, err := newListenerFromFileDescriptor(fd)
+			if err != nil {
+				return util.StatusWrapf(err, "Failed to use file descriptor %d as a listening socket", fd)
+			}
+			group.Go(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
+				if err := s.Serve(sock); err != nil {
+					return util.StatusWrapf(err, "gRPC server failed for file descriptor %d", fd)
+				}
+				return nil
+			})
+		}
+
+		// Listening sockets provided by launchd (socket activation on macOS).
+		for _, listenLaunchdSocketName := range configuration.ListenLaunchdSocketNames {
+			socks, err := newListenersFromLaunchdSocketName(listenLaunchdSocketName)
+			if err != nil {
+				return util.StatusWrapf(err, "Failed to activate launchd socket %#v", listenLaunchdSocketName)
+			}
+			for _, sock := range socks {
+				group.Go(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
+					if err := s.Serve(sock); err != nil {
+						return util.StatusWrapf(err, "gRPC server failed for launchd socket %#v", listenLaunchdSocketName)
+					}
+					return nil
+				})
+			}
+		}
 	}
 	return nil
+}
+
+func newListenerFromFileDescriptor(fd uint32) (net.Listener, error) {
+	f := os.NewFile(uintptr(fd), fmt.Sprintf("listen-fd-%d", fd))
+	if f == nil {
+		return nil, status.Error(codes.InvalidArgument, "Invalid file descriptor")
+	}
+	// net.FileListener() duplicates the file descriptor, so the
+	// original one must be closed to prevent a leak.
+	defer f.Close()
+	sock, err := net.FileListener(f)
+	if err != nil {
+		return nil, util.StatusWrap(err, "File descriptor is not a listening socket")
+	}
+	return sock, nil
+}
+
+func newRoutingStreamHandlerFromConfiguration(serverRelayConfigurations []serverRelayConfigWithGrpcClient) (grpc.StreamHandler, error) {
+	routeTable := make(map[string]grpc.StreamHandler)
+	for _, relay := range serverRelayConfigurations {
+		handler := NewForwardingStreamHandler(relay.grpcClient)
+		for _, service := range relay.config.Services {
+			if _, ok := routeTable[service]; ok {
+				return nil, status.Errorf(codes.InvalidArgument, "Duplicated gRPC relay for %v", service)
+			}
+			routeTable[service] = handler
+		}
+	}
+	return NewRoutingStreamHandler(routeTable), nil
 }

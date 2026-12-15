@@ -5,6 +5,10 @@
       extension: '',
     },
     {
+      name: 'linux_amd64_v3',
+      extension: '',
+    },
+    {
       name: 'linux_386',
       extension: '',
       testPlatform: 'linux_amd64',
@@ -59,6 +63,11 @@
       },
       'runs-on': '${{ matrix.host.os }}',
       name: 'build_and_test ${{ matrix.host.os }}',
+      [if doUpload then 'permissions']: {
+        contents: 'read',
+        'id-token': 'write',
+        packages: 'write',
+      },
       steps: [
         {
           name: 'Check out source code',
@@ -80,7 +89,7 @@
         [{
           name: platform.name + ": build${{ matrix.host.platform_name == '%s' && ' and test' || '' }}" % std.get(platform, 'testPlatform', platform.name),
           // Run tests only if we're not cross-compiling.
-          run: "bazel ${{ matrix.host.platform_name == '%s' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:%s --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..." % [
+          run: "bazel ${{ matrix.host.platform_name == '%s' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:%s //..." % [
             std.get(platform, 'testPlatform', platform.name),
             platform.name + if enableCgo then '_cgo' else '',
           ],
@@ -91,8 +100,8 @@
             [
               {
                 name: '%s: copy %s' % [platform.name, binary],
-                local executable = binary + platform.extension,
-                run: 'rm -f %s && bazel run --run_under cp --platforms=@rules_go//go/toolchain:%s //cmd/%s $(pwd)/%s' % [
+                local executable = '%s.%s' % [binary, platform.name + platform.extension],
+                run: 'rm -f %s && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:%s //cmd/%s $(pwd)/%s' % [
                   executable,
                   platform.name + if enableCgo then '_cgo' else '',
                   binary,
@@ -105,7 +114,7 @@
                 uses: 'actions/upload-artifact@v4',
                 with: {
                   name: '%s.%s' % [binary, platform.name],
-                  path: binary + platform.extension,
+                  path: '%s.%s' % [binary, platform.name + platform.extension],
                 },
                 'if': 'matrix.host.upload',
               },
@@ -127,10 +136,15 @@
               },
               'if': 'matrix.host.upload',
             },
+            {
+              name: 'Clean Bazel cache from previous steps',
+              run: 'bazel clean',
+              'if': 'matrix.host.upload',
+            },
           ] + [
             {
               name: 'Push container %s' % container,
-              run: 'bazel run --stamp //cmd/%s_container_push' % container,
+              run: 'bazel run --stamp --config=sign //cmd/%s_container_push' % container,
               'if': 'matrix.host.upload',
             }
             for container in containers
@@ -138,6 +152,80 @@
         )
         else []
       ),
+    },
+    [if doUpload then 'publish']: {
+      'runs-on': 'ubuntu-latest',
+      name: 'publish',
+      needs: ['build_and_test'],
+      permissions: {
+        attestations: 'write',
+        contents: 'write',
+        'id-token': 'write',
+      },
+      steps: [
+        {
+          name: 'Checkout the repository',
+          uses: 'actions/checkout@v4 ',
+        },
+        {
+          name: 'Download release artifacts',
+          uses: 'actions/download-artifact@v4',
+          with: {
+            'merge-multiple': true,
+            path: 'assets',
+          },
+        },
+        {
+          name: 'Install syft',
+          uses: 'anchore/sbom-action/download-syft@v0',
+          with: { 'syft-version': 'v1.57.2' },
+        },
+        {
+          name: 'Generate SBOMs',
+          run: 'for f in assets/*; do syft scan "file:${f}" -o "cyclonedx-json=${f}.cdx.json"; done',
+          shell: 'bash',
+        },
+        {
+          name: 'Calculate shasum',
+          run: 'shasum -a 256 assets/* > sha256',
+        },
+        {
+          name: 'Attest build provenance',
+          uses: 'actions/attest-build-provenance@v4',
+          with: { 'subject-path': 'assets/*' },
+        },
+        {
+          name: 'Set release Git user',
+          run: |||
+            git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git config --global user.name "github-actions[bot]"
+          |||,
+        },
+        {
+          name: 'Generate tag',
+          id: 'create_tag',
+          run: |||
+            BUILD_SCM_REVISION=$(git rev-parse --short HEAD)
+            BUILD_SCM_TIMESTAMP=$(TZ=UTC date --date "@$(git show -s --format=%ct HEAD)" +%Y%m%dT%H%M%SZ)
+            RELEASE_TAG="${BUILD_SCM_TIMESTAMP}-${BUILD_SCM_REVISION}"
+            git tag $RELEASE_TAG
+            git push --follow-tags
+            echo "release_tag=$RELEASE_TAG" >> $GITHUB_OUTPUT
+          |||,
+        },
+        {
+          name: 'Create GitHub release and upload artifacts',
+          uses: 'softprops/action-gh-release@v2',
+          with: {
+            make_latest: true,
+            tag_name: '${{ steps.create_tag.outputs.release_tag }}',
+            files: |||
+              assets/*
+              sha256
+            |||,
+          },
+        },
+      ],
     },
     lint: {
       'runs-on': 'ubuntu-latest',
