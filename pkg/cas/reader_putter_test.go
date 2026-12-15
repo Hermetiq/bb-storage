@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"sync"
 	"testing"
 	"testing/iotest"
 
@@ -54,16 +55,20 @@ func TestReaderPutterMultipleChunks(t *testing.T) {
 	}, 143, true)
 	require.NoError(t, err)
 
-	chunkStorage.EXPECT().FindMissing(ctx, expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 0).ToSingletonSet()).Return(expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 0).ToSingletonSet(), nil)
-	chunkStorage.EXPECT().FindMissing(ctx, expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 1).ToSingletonSet()).Return(expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 1).ToSingletonSet(), nil)
-	chunkStorage.EXPECT().Put(ctx, expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 0), gomock.Cond(func(x any) bool {
+	// Both chunks are looked up in one call, and written concurrently.
+	bothChunks := digest.NewSetBuilder(2).
+		Add(expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 0)).
+		Add(expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 1)).
+		Build()
+	chunkStorage.EXPECT().FindMissing(gomock.Any(), bothChunks).Return(bothChunks, nil)
+	chunkStorage.EXPECT().Put(gomock.Any(), expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 0), gomock.Cond(func(x any) bool {
 		chunk, ok := x.(*chunk.Chunk)
 		if !ok {
 			return false
 		}
 		return bytes.Equal(chunk.GetBytes(), data[:77])
 	})).Return(nil)
-	chunkStorage.EXPECT().Put(ctx, expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 1), gomock.Cond(func(x any) bool {
+	chunkStorage.EXPECT().Put(gomock.Any(), expectedChunkMapping.GetDigestAtIndex(d.GetInstanceName(), 1), gomock.Cond(func(x any) bool {
 		chunk, ok := x.(*chunk.Chunk)
 		if !ok {
 			return false
@@ -165,7 +170,7 @@ func TestReaderPutterPropagatesChunkMappingStorageErrors(t *testing.T) {
 	chunkStorage.EXPECT().FindMissing(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, digests digest.Set) (digest.Set, error) {
 		// Report all requested digests as missing.
 		return digests, nil
-	}).Times(2)
+	})
 	chunkStorage.EXPECT().Put(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
 	chunkMappingStorage.EXPECT().Put(ctx, d, gomock.Any()).Return(status.Error(codes.Internal, "Disk on fire"))
 
@@ -222,11 +227,11 @@ func FuzzReaderPutter(f *testing.F) {
 		chunkStorage := mock.NewMockBlobAccess[*chunk.Chunk](ctrl)
 		chunkMappingStorage := mock.NewMockBlobAccess[chunk.Mapping](ctrl)
 
-		type storedChunk struct {
-			digest digest.Digest
-			chunk  *chunk.Chunk
-		}
-		chunks := make([]storedChunk, 0)
+		// Chunks are written concurrently, so record them by digest,
+		// and reassemble the blob from the chunk mapping.
+		var lock sync.Mutex
+		chunks := map[digest.Digest]*chunk.Chunk{}
+		var chunkMapping *chunk.Mapping
 		chunkStorage.EXPECT().FindMissing(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, digests digest.Set) (digest.Set, error) {
 				// Report all requested digests as missing, so that
@@ -236,22 +241,41 @@ func FuzzReaderPutter(f *testing.F) {
 		).AnyTimes()
 		chunkStorage.EXPECT().Put(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, d digest.Digest, c *chunk.Chunk) error {
-				chunks = append(chunks, storedChunk{digest: d, chunk: c})
+				lock.Lock()
+				defer lock.Unlock()
+				chunks[d] = c
 				return nil
 			},
 		).AnyTimes()
-		chunkMappingStorage.EXPECT().Put(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		chunkMappingStorage.EXPECT().Put(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, d digest.Digest, m chunk.Mapping) error {
+				chunkMapping = &m
+				return nil
+			},
+		).AnyTimes()
 
 		require.NoError(cas.NewReaderPutter(chunkStorage, chunkMappingStorage).PutReader(ctx, d, bytes.NewReader(originalData), params))
 
-		composedData := make([]byte, 0, dataSizeBytes)
-		for i, c := range chunks {
-			require.Equal(c.chunk.ComputeDigest(digestFunction), c.digest, "Digest mismatch for chunk %d.", i)
-			composedData = append(composedData, c.chunk.GetBytes()...)
+		for chunkDigest, c := range chunks {
+			require.Equal(c.ComputeDigest(digestFunction), chunkDigest, "Digest mismatch for chunk %s.", chunkDigest)
 		}
-		require.Equal(originalData, composedData)
+		var chunkDigests []digest.Digest
+		if chunkMapping != nil {
+			chunkDigests = chunkMapping.GetDigests(d.GetInstanceName())
+		} else {
+			for chunkDigest := range chunks {
+				chunkDigests = append(chunkDigests, chunkDigest)
+			}
+		}
+		composedData := make([]byte, 0, dataSizeBytes)
+		for _, chunkDigest := range chunkDigests {
+			c, ok := chunks[chunkDigest]
+			require.True(ok, "Chunk %s of the mapping was not written", chunkDigest)
+			composedData = append(composedData, c.GetBytes()...)
+		}
+		require.True(bytes.Equal(originalData, composedData), "Reassembled data differs from the original")
 
-		numberOfChunks := len(chunks)
+		numberOfChunks := len(chunkDigests)
 		minNumberOfChunks := dataSizeBytes / fuzzMaxChunkSize
 		require.GreaterOrEqual(numberOfChunks, minNumberOfChunks, "Produced fewer chunks than should be possible.")
 
