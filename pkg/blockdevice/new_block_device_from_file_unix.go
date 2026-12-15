@@ -30,7 +30,7 @@ func NewBlockDeviceFromFile(path string, minimumSizeBytes int, zeroInitialize bo
 		unix.Close(fd)
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to obtain size of file %#v", path)
 	}
-	sectorSizeBytes := int(stat.Blksize)
+	sectorSizeBytes := max(int(stat.Blksize), unix.Getpagesize())
 	mappedSize, err := roundedFileSize(minimumSizeBytes, sectorSizeBytes)
 	if err != nil {
 		unix.Close(fd)

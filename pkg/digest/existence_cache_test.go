@@ -24,7 +24,7 @@ func TestExistenceCache(t *testing.T) {
 		digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "6fc422233a40a75a1f028e11c3cd1140", 7),
 		digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "ebbbb099e9d2f7892d97ab3640ae8283", 9),
 	}
-	allDigests := digest.NewSetBuilder().
+	allDigests := digest.NewSetBuilder(0).
 		Add(digests[0]).
 		Add(digests[1]).
 		Add(digests[2]).
@@ -35,7 +35,8 @@ func TestExistenceCache(t *testing.T) {
 	require.Equal(
 		t,
 		allDigests,
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 
 	// Deleting nothing should have no effect.
 	clock.EXPECT().Now().Return(time.Unix(1001, 0))
@@ -44,12 +45,13 @@ func TestExistenceCache(t *testing.T) {
 	require.Equal(
 		t,
 		allDigests,
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 
 	// Mark the first two elements as existing. RemoveExisting()
 	// should now start pruning them from the input set.
 	clock.EXPECT().Now().Return(time.Unix(1003, 0))
-	existenceCache.Add(digest.NewSetBuilder().
+	existenceCache.Add(digest.NewSetBuilder(0).
 		Add(digests[0]).
 		Add(digests[1]).
 		Build())
@@ -57,7 +59,8 @@ func TestExistenceCache(t *testing.T) {
 	require.Equal(
 		t,
 		digests[2].ToSingletonSet(),
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 
 	// If we touch digests[1] and insert digests[2], digests[0]
 	// should be knocked out of the LRU cache.
@@ -65,50 +68,56 @@ func TestExistenceCache(t *testing.T) {
 	require.Equal(
 		t,
 		digest.EmptySet,
-		existenceCache.RemoveExisting(digest.NewSetBuilder().
+		existenceCache.RemoveExisting(digest.NewSetBuilder(0).
 			Add(digests[1]).
-			Build()))
+			Build()),
+	)
 	clock.EXPECT().Now().Return(time.Unix(1006, 0))
-	existenceCache.Add(digest.NewSetBuilder().
+	existenceCache.Add(digest.NewSetBuilder(0).
 		Add(digests[2]).
 		Build())
 	clock.EXPECT().Now().Return(time.Unix(1007, 0))
 	require.Equal(
 		t,
 		digests[0].ToSingletonSet(),
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 
 	// digests[1] was inserted at t = 1003, so it should disappear
 	// after t = 1063.
 	clock.EXPECT().Now().Return(time.Unix(1063, 0))
 	require.Equal(
 		t,
-		digest.NewSetBuilder().
+		digest.NewSetBuilder(0).
 			Add(digests[0]).
 			Build(),
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 	clock.EXPECT().Now().Return(time.Unix(1063, 1))
 	require.Equal(
 		t,
-		digest.NewSetBuilder().
+		digest.NewSetBuilder(0).
 			Add(digests[0]).
 			Add(digests[1]).
 			Build(),
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 
 	// digests[2] was inserted at t = 1006, so it should disappear
 	// after t = 1066.
 	clock.EXPECT().Now().Return(time.Unix(1066, 0))
 	require.Equal(
 		t,
-		digest.NewSetBuilder().
+		digest.NewSetBuilder(0).
 			Add(digests[0]).
 			Add(digests[1]).
 			Build(),
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 	clock.EXPECT().Now().Return(time.Unix(1066, 1))
 	require.Equal(
 		t,
 		allDigests,
-		existenceCache.RemoveExisting(allDigests))
+		existenceCache.RemoveExisting(allDigests),
+	)
 }

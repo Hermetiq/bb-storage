@@ -142,6 +142,15 @@ func (cf baseClientFactory) NewClientFromConfiguration(config *configuration.Cli
 		dialOptions = append(dialOptions, grpc.WithPerRPCCredentials(perRPC))
 	}
 
+	// Optional: credential helper.
+	if helperConfig := config.CredentialHelper; helperConfig != nil {
+		perRPC, err := NewCredentialHelperCredentialsFromConfiguration(helperConfig, clock.SystemClock)
+		if err != nil {
+			return nil, util.StatusWrap(err, "Failed to create credential helper credentials")
+		}
+		dialOptions = append(dialOptions, grpc.WithPerRPCCredentials(perRPC))
+	}
+
 	// Optional: Keepalive.
 	if config.Keepalive != nil {
 		time := config.Keepalive.Time
@@ -167,10 +176,12 @@ func (cf baseClientFactory) NewClientFromConfiguration(config *configuration.Cli
 		}
 		unaryInterceptors = append(
 			unaryInterceptors,
-			NewMetadataAddingUnaryClientInterceptor(headerValues))
+			NewMetadataAddingUnaryClientInterceptor(headerValues),
+		)
 		streamInterceptors = append(
 			streamInterceptors,
-			NewMetadataAddingStreamClientInterceptor(headerValues))
+			NewMetadataAddingStreamClientInterceptor(headerValues),
+		)
 	}
 
 	// Optional: proxying.
@@ -197,10 +208,12 @@ func (cf baseClientFactory) NewClientFromConfiguration(config *configuration.Cli
 		}
 		unaryInterceptors = append(
 			unaryInterceptors,
-			NewMetadataExtractingAndForwardingUnaryClientInterceptor(extractor))
+			NewMetadataExtractingAndForwardingUnaryClientInterceptor(extractor),
+		)
 		streamInterceptors = append(
 			streamInterceptors,
-			NewMetadataExtractingAndForwardingStreamClientInterceptor(extractor))
+			NewMetadataExtractingAndForwardingStreamClientInterceptor(extractor),
+		)
 	}
 
 	// Optional: service config.
@@ -211,12 +224,14 @@ func (cf baseClientFactory) NewClientFromConfiguration(config *configuration.Cli
 		}
 		dialOptions = append(
 			dialOptions,
-			grpc.WithDefaultServiceConfig(string(serviceConfigJSON)))
+			grpc.WithDefaultServiceConfig(string(serviceConfigJSON)),
+		)
 	}
 
 	dialOptions = append(
 		dialOptions,
 		grpc.WithChainUnaryInterceptor(unaryInterceptors...),
-		grpc.WithChainStreamInterceptor(streamInterceptors...))
+		grpc.WithChainStreamInterceptor(streamInterceptors...),
+	)
 	return cf.dialer(context.Background(), config.Address, dialOptions...)
 }

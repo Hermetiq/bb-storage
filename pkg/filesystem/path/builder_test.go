@@ -63,14 +63,14 @@ func TestBuilder(t *testing.T) {
 		for _, data := range [][]string{
 			{".", "."},
 			{"..", ".."},
-			{"/", "\\"},
+			{"/", "\\."},
 			{"hello", "hello"},
-			{"hello/", "hello\\"},
+			{"hello/", "hello\\."},
 			{"hello/..", "hello\\.."},
-			{"/hello/", "\\hello\\"},
+			{"/hello/", "\\hello\\."},
 			{"/hello/..", "\\hello\\.."},
 			{"/hello/../world", "\\hello\\..\\world"},
-			{"/hello/../world/", "\\hello\\..\\world\\"},
+			{"/hello/../world/", "\\hello\\..\\world\\."},
 			{"/hello/../world/foo", "\\hello\\..\\world\\foo"},
 		} {
 			p := data[0]
@@ -92,16 +92,16 @@ func TestBuilder(t *testing.T) {
 
 	t.Run("WindowsIdentity", func(t *testing.T) {
 		for _, p := range []string{
-			"C:\\",
-			"C:\\hello\\",
+			"C:\\.",
+			"C:\\hello\\.",
 			"C:\\hello\\..",
 			"C:\\hello\\..\\world",
-			"C:\\hello\\..\\world\\",
+			"C:\\hello\\..\\world\\.",
 			"C:\\hello\\..\\world\\foo",
 			"C:\\hello\\..\\world\\foo",
-			"\\\\server\\share\\hello\\",
+			"\\\\server\\share\\hello\\.",
 			"\\\\server\\share\\hello\\..\\world",
-			"\\\\server\\share\\hello\\..\\world\\",
+			"\\\\server\\share\\hello\\..\\world\\.",
 			"\\\\server\\share\\hello\\..\\world\\foo",
 		} {
 			t.Run(p, func(t *testing.T) {
@@ -146,19 +146,19 @@ func TestBuilder(t *testing.T) {
 	t.Run("WindowsParseCasing", func(t *testing.T) {
 		for _, data := range [][]string{
 			{"./bar", "bar"},
-			{"./bar\\", "bar\\"},
-			{"c:", "C:\\"},
-			{"c:.", "C:\\"},
+			{"./bar\\", "bar\\."},
+			{"c:", "C:\\."},
+			{"c:.", "C:\\."},
 			{"c:Hello", "C:\\Hello"},
-			{"c:\\", "C:\\"},
-			{"c:\\.", "C:\\"},
-			{"c:\\Hello\\", "C:\\Hello\\"},
-			{"c:\\Hello\\.", "C:\\Hello\\"},
+			{"c:\\", "C:\\."},
+			{"c:\\.", "C:\\."},
+			{"c:\\Hello\\", "C:\\Hello\\."},
+			{"c:\\Hello\\.", "C:\\Hello\\."},
 			{"c:\\Hello\\..", "C:\\Hello\\.."},
 			{"c:\\Hello\\.\\world", "C:\\Hello\\world"},
 			{"c:\\Hello\\..\\world", "C:\\Hello\\..\\world"},
 			{"c:\\Hello\\..\\world", "C:\\Hello\\..\\world"},
-			{"c:\\Hello\\..\\world\\", "C:\\Hello\\..\\world\\"},
+			{"c:\\Hello\\..\\world\\", "C:\\Hello\\..\\world\\."},
 			{"c:\\Hello\\..\\world\\foo", "C:\\Hello\\..\\world\\foo"},
 			{"c:\\\\Hello\\\\..\\world\\foo", "C:\\Hello\\..\\world\\foo"},
 			{"\\\\Server\\Share\\Hello\\\\..\\world\\foo", "\\\\Server\\Share\\Hello\\..\\world\\foo"},
@@ -213,25 +213,27 @@ func TestBuilder(t *testing.T) {
 			"./.":                                 ".",
 			"../":                                 "..",
 			"../.":                                "..",
-			"/.":                                  "\\",
-			"/./":                                 "\\",
-			"/..":                                 "\\",
-			"/../":                                "\\",
-			"/hello/.":                            "\\hello\\",
+			"/.":                                  "\\.",
+			"/./":                                 "\\.",
+			"/..":                                 "\\.",
+			"/../":                                "\\.",
+			"/hello/.":                            "\\hello\\.",
 			"/hello/../.":                         "\\hello\\..",
 			"//Server/Share/hello":                "\\\\Server\\Share\\hello",
-			"//Server/Share/.":                    "\\\\Server\\Share\\",
-			"//Server/Share/./":                   "\\\\Server\\Share\\",
-			"//Server/Share/..":                   "\\\\Server\\Share\\",
-			"//Server/Share/../":                  "\\\\Server\\Share\\",
-			"//Server/Share/hello/.":              "\\\\Server\\Share\\hello\\",
+			"//Server/Share/.":                    "\\\\Server\\Share\\.",
+			"//Server/Share/./":                   "\\\\Server\\Share\\.",
+			"//Server/Share/..":                   "\\\\Server\\Share\\.",
+			"//Server/Share/../":                  "\\\\Server\\Share\\.",
+			"//Server/Share/hello/.":              "\\\\Server\\Share\\hello\\.",
 			"//Server/Share/hello/../.":           "\\\\Server\\Share\\hello\\..",
 			"/\\Server\\Share/hello/../.":         "\\\\Server\\Share\\hello\\..",
-			"\\\\?\\C:\\hello\\.":                 "C:\\hello\\",
-			"\\\\?\\UNC\\Server\\Share\\hello\\.": "\\\\Server\\Share\\hello\\",
-			"\\??\\C:\\hello\\.":                  "C:\\hello\\",
+			"\\\\?\\C:\\hello\\.":                 "C:\\hello\\.",
+			"\\\\?\\UNC\\Server\\Share\\hello\\.": "\\\\Server\\Share\\hello\\.",
+			"\\??\\C:\\hello\\.":                  "C:\\hello\\.",
 			"\\??\\Z:\\file0":                     "Z:\\file0",
-			"\\??\\UNC\\Server\\Share\\hello\\.":  "\\\\Server\\Share\\hello\\",
+			"\\??\\UNC\\Server\\Share\\hello\\.":  "\\\\Server\\Share\\hello\\.",
+			"\\\\.\\C:\\hello\\.":                 "C:\\hello\\.",
+			"\\\\.\\UNC\\Server\\Share\\hello\\.": "\\\\Server\\Share\\hello\\.",
 		} {
 			t.Run(from, func(t *testing.T) {
 				builder1, scopeWalker1 := path.EmptyBuilder.Join(path.VoidScopeWalker)
@@ -390,6 +392,27 @@ func TestBuilder(t *testing.T) {
 		require.Equal(t, "C:\\world", mustGetWindowsString(builder1))
 	})
 
+	t.Run("ResolveTerminalSymlink", func(t *testing.T) {
+		// If the final component of a Builder is a symbolic
+		// link, resolution should continue at its target.
+		p, s := path.EmptyBuilder.Join(path.VoidScopeWalker)
+		require.NoError(t, path.Resolve(path.UNIXFormat.NewParser("a/b"), s))
+
+		dirX := mock.NewMockComponentWalker(ctrl)
+		dirA := mock.NewMockComponentWalker(ctrl)
+		dirX.EXPECT().OnDirectory(path.MustNewComponent("a")).
+			Return(path.GotDirectory{Child: dirA}, nil)
+		scopeWalker := mock.NewMockScopeWalker(ctrl)
+		dirA.EXPECT().OnTerminal(path.MustNewComponent("b")).Return(&path.GotSymlink{
+			Parent: scopeWalker,
+			Target: path.UNIXFormat.NewParser("c"),
+		}, nil)
+		dirY := mock.NewMockComponentWalker(ctrl)
+		scopeWalker.EXPECT().OnRelative().Return(dirY, nil)
+		dirY.EXPECT().OnTerminal(path.MustNewComponent("c"))
+		require.NoError(t, path.Resolve(p, path.NewRelativeScopeWalker(dirX)))
+	})
+
 	t.Run("UNCShareInvoke", func(t *testing.T) {
 		scopeWalker := mock.NewMockScopeWalker(ctrl)
 		componentWalker := mock.NewMockComponentWalker(ctrl)
@@ -443,6 +466,28 @@ func TestBuilder(t *testing.T) {
 		builder, s := path.EmptyBuilder.Join(scopeWalker)
 		require.NoError(t, path.Resolve(path.WindowsFormat.NewParser("\\??\\UNC\\myserver\\myshare\\data.txt"), s))
 		require.Equal(t, "\\\\myserver\\myshare\\data.txt", mustGetWindowsString(builder))
+	})
+
+	t.Run("DeviceNamespaceDrivePath", func(t *testing.T) {
+		scopeWalker := mock.NewMockScopeWalker(ctrl)
+		componentWalker := mock.NewMockComponentWalker(ctrl)
+		scopeWalker.EXPECT().OnDriveLetter('C').Return(componentWalker, nil)
+		componentWalker.EXPECT().OnTerminal(path.MustNewComponent("file.txt"))
+
+		builder, s := path.EmptyBuilder.Join(scopeWalker)
+		require.NoError(t, path.Resolve(path.WindowsFormat.NewParser(`\\.\C:\file.txt`), s))
+		require.Equal(t, "C:\\file.txt", mustGetWindowsString(builder))
+	})
+
+	t.Run("DeviceNamespaceUNCPath", func(t *testing.T) {
+		scopeWalker := mock.NewMockScopeWalker(ctrl)
+		componentWalker := mock.NewMockComponentWalker(ctrl)
+		scopeWalker.EXPECT().OnShare("server", "share").Return(componentWalker, nil)
+		componentWalker.EXPECT().OnTerminal(path.MustNewComponent("file.txt"))
+
+		builder, s := path.EmptyBuilder.Join(scopeWalker)
+		require.NoError(t, path.Resolve(path.WindowsFormat.NewParser(`\\.\UNC\server\share\file.txt`), s))
+		require.Equal(t, "\\\\server\\share\\file.txt", mustGetWindowsString(builder))
 	})
 
 	t.Run("RelativeDrivePaths", func(t *testing.T) {
@@ -532,4 +577,136 @@ func TestBuilder(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestBuilderRelativeToReversible(t *testing.T) {
+	newBuilder := func(p path.Parser) *path.Builder {
+		b, scopeWalker := path.EmptyBuilder.Join(path.VoidScopeWalker)
+		if err := path.Resolve(p, scopeWalker); err != nil {
+			panic(err)
+		}
+		return b
+	}
+
+	t.Run("UNIX", func(t *testing.T) {
+		for _, testCase := range []struct {
+			path     string
+			base     string
+			expected string
+		}{
+			{".", ".", "."},
+			{"a/b/c", "a", "b/c"},
+			{"a/b/c/", "a", "b/c/"},
+			{"a/b", "a/b", "."},
+			{"a/b/", "a/b", "."},
+			{"a", "a/b/c", "../.."},
+			{"x/y", "a/b", "../../x/y"},
+			{"x/y/", "a/b", "../../x/y/"},
+			{"../x", "a", "../../x"},
+			{"a/../x", "a", "../x"},
+			{"a/../x", "b", "../a/../x"},
+			{"a/..", "a/b", "../.."},
+			{"/usr/lib", "usr/bin", "../lib"},
+			{"/usr/lib/", "usr/bin", "../lib/"},
+			{"/", "a/b", "../.."},
+			{"/", ".", "."},
+		} {
+			b := newBuilder(path.UNIXFormat.NewParser(testCase.path))
+			require.Equal(
+				t,
+				testCase.expected,
+				b.RelativeToReversible(mustParseForwardPath(testCase.base)).GetUNIXString(),
+				testCase,
+			)
+		}
+	})
+
+	t.Run("Windows", func(t *testing.T) {
+		for _, testCase := range []struct {
+			path     string
+			base     string
+			expected string
+		}{
+			{"C:\\a\\b\\x", "a/c", "..\\b\\x"},
+			{"\\\\server\\share\\a\\x", "a", "x"},
+		} {
+			b := newBuilder(path.WindowsFormat.NewParser(testCase.path))
+			require.Equal(
+				t,
+				testCase.expected,
+				mustGetWindowsString(b.RelativeToReversible(mustParseForwardPath(testCase.base))),
+				testCase,
+			)
+		}
+	})
+
+	t.Run("Reversibility", func(t *testing.T) {
+		// Components that were reversible in the original path
+		// should remain reversible. The ".." components that
+		// were added should not be.
+		b1, scopeWalker := path.EmptyBuilder.Join(path.NewRelativeScopeWalker(path.ReversibleVoidComponentWalker))
+		require.NoError(t, path.Resolve(path.UNIXFormat.NewParser("a/b/c/"), scopeWalker))
+		b2, scopeWalker := b1.RelativeToReversible(mustParseForwardPath("a/x")).Join(path.VoidScopeWalker)
+		require.NoError(t, path.Resolve(path.UNIXFormat.NewParser("../../.."), scopeWalker))
+		require.Equal(t, "../..", b2.GetUNIXString())
+	})
+
+	t.Run("Chroot", func(t *testing.T) {
+		// Builder.RelativeToReversible() can be used to compute
+		// the target of a symbolic link located in directory d,
+		// where the target is resolved as if d's root directory
+		// were the root directory of the file system. This
+		// means that ".." components that are applied against
+		// the root directory are discarded.
+		for _, testCase := range []struct {
+			d        string
+			target   string
+			expected string
+		}{
+			{"usr/bin", "/etc/alternatives/java", "../../etc/alternatives/java"},
+			{"usr/bin", "../lib/libfoo.so", "../lib/libfoo.so"},
+			{"bin", "../../foo", "../foo"},
+			{".", "../..", "."},
+			{"a/b", "/", "../.."},
+			{"d", "a/../../b", "a/../../b"},
+			{"usr/bin", "/etc/foo/", "../../etc/foo/"},
+			{"etc/foo", "/etc/x", "../x"},
+			{"a", "/a/b/../c", "b/../c"},
+		} {
+			// Resolve d with a trailing slash. Otherwise its
+			// final component is resolved through
+			// OnTerminal(), causing Builder to consider it
+			// non-reversible.
+			d := mustParseForwardPath(testCase.d)
+			dWithTrailingSlash, _ := d.Join(path.VoidComponentWalker)
+			b1, scopeWalker := path.RootBuilder.Join(path.NewRelativeScopeWalker(path.ReversibleVoidComponentWalker))
+			require.NoError(t, path.Resolve(*dWithTrailingSlash, scopeWalker))
+			b2, scopeWalker := b1.Join(path.VoidScopeWalker)
+			require.NoError(t, path.Resolve(path.UNIXFormat.NewParser(testCase.target), scopeWalker))
+			require.Equal(t, testCase.expected, b2.RelativeToReversible(d).GetUNIXString(), testCase)
+		}
+	})
+}
+
+func TestBuilderStripTrailingSlash(t *testing.T) {
+	for _, testCase := range []struct {
+		path     string
+		original string
+		stripped string
+	}{
+		{".", ".", "."},
+		{"/", "/", "/"},
+		{"a", "a", "a"},
+		{"a/", "a/", "a"},
+		{"/a/b/", "/a/b/", "/a/b"},
+		{"../", "..", ".."},
+		{"a/../", "a/..", "a/.."},
+	} {
+		b, scopeWalker := path.EmptyBuilder.Join(path.VoidScopeWalker)
+		require.NoError(t, path.Resolve(path.UNIXFormat.NewParser(testCase.path), scopeWalker))
+		require.Equal(t, testCase.stripped, b.StripTrailingSlash().GetUNIXString(), testCase.path)
+
+		// The original path should be left intact.
+		require.Equal(t, testCase.original, b.GetUNIXString(), testCase.path)
+	}
 }

@@ -45,7 +45,8 @@ func TestRemoteRequestHeadersAuthenticatorFailure(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.Unauthenticated, "Remote authentication failed: Server offline"),
-			err)
+			err,
+		)
 	})
 
 	t.Run("InvalidVerdict", func(t *testing.T) {
@@ -72,7 +73,8 @@ func TestRemoteRequestHeadersAuthenticatorFailure(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.Unauthenticated, "Invalid authentication verdict"),
-			err)
+			err,
+		)
 	})
 }
 
@@ -113,7 +115,8 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.Unauthenticated, "You are an alien: "+token),
-			err)
+			err,
+		)
 	}
 
 	t.Run("SuccessAllow", func(t *testing.T) {
@@ -181,7 +184,8 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 		testutil.RequireEqualStatus(
 			t,
 			status.Error(codes.Unauthenticated, "You are an alien: deny3"),
-			err)
+			err,
+		)
 	})
 
 	t.Run("ExpireResponses", func(t *testing.T) {
@@ -275,7 +279,8 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 			testutil.RequireEqualStatus(
 				t,
 				status.Error(codes.Unauthenticated, "Invalid authentication verdict"),
-				err)
+				err,
+			)
 			close(done)
 		}
 		authRelease["token1"] = make(chan struct{})
@@ -295,7 +300,8 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 			testutil.RequireEqualStatus(
 				t,
 				status.Error(codes.Canceled, "context canceled"),
-				err)
+				err,
+			)
 			close(done1c)
 		}()
 		// Nothing done yet.
@@ -371,7 +377,8 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 			testutil.RequireEqualStatus(
 				t,
 				status.Error(codes.Unauthenticated, verdict),
-				err)
+				err,
+			)
 		}
 
 		authRelease["token1"] = make(chan struct{})
@@ -410,5 +417,42 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 		}
 		<-done1b
 		<-done1c
+	})
+
+	t.Run("MultiHeaderCacheKeyStable", func(t *testing.T) {
+		client := mock.NewMockClientConnInterface(ctrl)
+		clock := mock.NewMockClock(ctrl)
+
+		clock.EXPECT().Now().Return(time.Unix(1000, 0)).AnyTimes()
+
+		// A request with two or more header entries exercises the
+		// non-deterministic serialization of the protobuf map field
+		// RequestMetadata. Without deterministic marshaling, every call
+		// would compute a different cache key, defeating both caching and
+		// request deduplication.
+		client.EXPECT().Invoke(
+			ctx, "/buildbarn.auth.Authentication/Authenticate", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(remoteService).Times(1)
+
+		authenticator := auth.NewRemoteRequestHeadersAuthenticator(
+			client,
+			structpb.NewStringValue("auth-scope"),
+			clock,
+			eviction.NewLRUSet[auth.RemoteRequestHeadersAuthenticatorCacheKey](),
+			100,
+		)
+
+		headers := map[string][]string{
+			"Authorization":   {"allow"},
+			"X-Custom":        {"extra"},
+			"X-Forwarded-For": {"1.2.3.4"},
+		}
+		for i := 0; i < 100; i++ {
+			authMetadata, err := authenticator.Authenticate(ctx, headers)
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{
+				"public": "You're totally who you say you are: allow",
+			}, authMetadata.GetRaw())
+		}
 	})
 }
