@@ -31,7 +31,8 @@ var (
 			Name:      "sharding_puts_total",
 			Help:      "Number of Put() calls on replicated sharding, by how many of the item's two homes stored the value.",
 		},
-		[]string{"storage_type", "outcome"})
+		[]string{"storage_type", "outcome"},
+	)
 	replicatedShardingHintRequests = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "buildbarn",
@@ -39,7 +40,8 @@ var (
 			Name:      "sharding_hint_requests_total",
 			Help:      "Number of requests to hold a hint for the home that missed a write, made after writes that only one home stored, by result.",
 		},
-		[]string{"storage_type", "result"})
+		[]string{"storage_type", "result"},
+	)
 	replicatedShardingAttempts = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "buildbarn",
@@ -47,7 +49,8 @@ var (
 			Name:      "sharding_attempts_total",
 			Help:      "Number of calls replicated sharding made to one shard, by result.",
 		},
-		[]string{"storage_type", "backend", "result"})
+		[]string{"storage_type", "backend", "result"},
+	)
 	replicatedShardingGetFallthroughs = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "buildbarn",
@@ -55,7 +58,8 @@ var (
 			Name:      "sharding_get_fallthroughs_total",
 			Help:      "Number of Get() calls on replicated sharding that also asked the item's other home, by why.",
 		},
-		[]string{"storage_type", "reason"})
+		[]string{"storage_type", "reason"},
+	)
 	replicatedShardingAsymmetric = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "buildbarn",
@@ -63,7 +67,8 @@ var (
 			Name:      "sharding_asymmetric_total",
 			Help:      "Number of items for which one home reported the item present and the other reported it missing.",
 		},
-		[]string{"storage_type", "operation"})
+		[]string{"storage_type", "operation"},
+	)
 )
 
 // ReplicationPolicy describes how replicated sharding treats one type

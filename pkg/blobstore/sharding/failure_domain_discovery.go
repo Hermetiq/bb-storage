@@ -37,7 +37,8 @@ var (
 			Name:      "sharding_failure_domain",
 			Help:      "1 for each shard's known failure domain.",
 		},
-		[]string{"storage_type", "backend", "failure_domain"})
+		[]string{"storage_type", "backend", "failure_domain"},
+	)
 	failureDomainDiscoveryUnknown = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: "buildbarn",
@@ -45,7 +46,8 @@ var (
 			Name:      "sharding_failure_domain_unknown",
 			Help:      "1 while neither the shard nor any peer has reported the shard's failure domain.",
 		},
-		[]string{"storage_type", "backend"})
+		[]string{"storage_type", "backend"},
+	)
 	failureDomainDiscoveryExpectedShare = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: "buildbarn",
@@ -53,7 +55,8 @@ var (
 			Name:      "sharding_expected_share",
 			Help:      "The share of items for which the shard is one of the two homes, from a fixed sample of hashes.",
 		},
-		[]string{"storage_type", "backend"})
+		[]string{"storage_type", "backend"},
+	)
 )
 
 // FailureDomainSource reports a shard's failure domain, and the

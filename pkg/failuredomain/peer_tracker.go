@@ -33,7 +33,8 @@ var (
 			Name:      "peer_unknown",
 			Help:      "1 while this storage server hasn't heard a peer's failure domain.",
 		},
-		[]string{"peer"})
+		[]string{"peer"},
+	)
 )
 
 // PeerTracker asks the other storage servers of a sharded storage for

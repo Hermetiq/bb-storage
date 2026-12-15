@@ -34,7 +34,8 @@ var (
 			Name:      "sharding_repairs_total",
 			Help:      "Number of copies between an item's two homes, by what became of them.",
 		},
-		[]string{"storage_type", "result"})
+		[]string{"storage_type", "result"},
+	)
 	repairQueueEntries = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: "buildbarn",
@@ -42,7 +43,8 @@ var (
 			Name:      "sharding_repair_queue_entries",
 			Help:      "Number of copies waiting in the repair queue.",
 		},
-		[]string{"storage_type"})
+		[]string{"storage_type"},
+	)
 )
 
 // Repairer is told about items that one of their homes has and the

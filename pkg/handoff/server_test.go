@@ -81,7 +81,7 @@ type fakeHandoffClient struct {
 	countHints func(target string) (uint64, error)
 }
 
-func (c fakeHandoffClient) AddHints(ctx context.Context, in *handoff_pb.AddHintsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+func (fakeHandoffClient) AddHints(ctx context.Context, in *handoff_pb.AddHintsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	panic("not used")
 }
 

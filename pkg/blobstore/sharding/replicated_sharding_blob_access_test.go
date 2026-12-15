@@ -118,7 +118,7 @@ func (p *fakePod) FindMissing(ctx context.Context, digests digest.Set) (digest.S
 	return missing.Build(), nil
 }
 
-func (p *fakePod) Prefetch(ctx context.Context, digests digest.Set) error {
+func (*fakePod) Prefetch(ctx context.Context, digests digest.Set) error {
 	return nil
 }
 
@@ -139,9 +139,9 @@ type fakeTimer struct{}
 
 func (fakeTimer) Stop() bool { return true }
 
-func (c *fakeClock) Now() time.Time { return time.Unix(1000, 0) }
+func (*fakeClock) Now() time.Time { return time.Unix(1000, 0) }
 
-func (c *fakeClock) NewContextWithTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+func (*fakeClock) NewContextWithTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithCancel(parent)
 }
 
@@ -153,7 +153,7 @@ func (c *fakeClock) NewTimer(d time.Duration) (clock.Timer, <-chan time.Time) {
 	return fakeTimer{}, ch
 }
 
-func (c *fakeClock) NewTicker(d time.Duration) (clock.Ticker, <-chan time.Time) {
+func (*fakeClock) NewTicker(d time.Duration) (clock.Ticker, <-chan time.Time) {
 	panic("not used")
 }
 

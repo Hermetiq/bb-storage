@@ -105,9 +105,9 @@ func (p *memPod) FindMissing(ctx context.Context, digests digest.Set) (digest.Se
 	return missing.Build(), nil
 }
 
-func (p *memPod) Prefetch(ctx context.Context, digests digest.Set) error { return nil }
+func (*memPod) Prefetch(ctx context.Context, digests digest.Set) error { return nil }
 
-func (p *memPod) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
+func (*memPod) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
 	return &remoteexecution.ServerCapabilities{}, nil
 }
 
@@ -123,7 +123,7 @@ type manualTimer struct{}
 
 func (manualTimer) Stop() bool { return true }
 
-func (c *manualClock) Now() time.Time { return time.Unix(1000, 0) }
+func (*manualClock) Now() time.Time { return time.Unix(1000, 0) }
 
 func (c *manualClock) NewContextWithTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
@@ -141,7 +141,7 @@ func (c *manualClock) NewTimer(d time.Duration) (clock.Timer, <-chan time.Time) 
 	return manualTimer{}, ch
 }
 
-func (c *manualClock) NewTicker(d time.Duration) (clock.Ticker, <-chan time.Time) {
+func (*manualClock) NewTicker(d time.Duration) (clock.Ticker, <-chan time.Time) {
 	panic("not used")
 }
 
@@ -198,7 +198,8 @@ func newHolderSetup(t *testing.T, checkWithGet bool, maximumHints int) *holderSe
 		},
 		[]string{"a", "b"},
 		s.clock,
-		maximumHints)
+		maximumHints,
+	)
 	return s
 }
 
@@ -444,6 +445,7 @@ func rebuildWithTarget(t *testing.T, s *holderSetup, key string, target blobstor
 		},
 		[]string{"a", "b"},
 		s.clock,
-		handoff.MaximumHints)
+		handoff.MaximumHints,
+	)
 	return s
 }

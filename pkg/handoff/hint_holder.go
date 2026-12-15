@@ -52,7 +52,8 @@ var (
 			Name:      "hints",
 			Help:      "Number of hints held for each target shard, including those being delivered.",
 		},
-		[]string{"target"})
+		[]string{"target"},
+	)
 	hintHolderHintsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "buildbarn",
@@ -60,7 +61,8 @@ var (
 			Name:      "hints_total",
 			Help:      "Number of hints, by what became of them.",
 		},
-		[]string{"result"})
+		[]string{"result"},
+	)
 )
 
 type hintKey struct {

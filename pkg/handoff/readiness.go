@@ -34,7 +34,8 @@ var (
 			Subsystem: "handoff",
 			Name:      "catching_up",
 			Help:      "1 while this storage server waits for its peers' hints before reporting itself ready.",
-		})
+		},
+	)
 )
 
 // ReadinessChecker decides when a storage server that starts may

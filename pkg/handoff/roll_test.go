@@ -65,7 +65,8 @@ func newRollCluster(t *testing.T, podsPerDomain int) *rollCluster {
 			},
 			peers,
 			&manualClock{},
-			handoff.MaximumHints))
+			handoff.MaximumHints,
+		))
 	}
 	return c
 }
@@ -101,7 +102,8 @@ func (c *rollCluster) newClient(t *testing.T, withHints bool) blobstore.BlobAcce
 		5*time.Second,
 		hintSenders,
 		nil,
-		"test")
+		"test",
+	)
 }
 
 // waitUntilReady waits as the readiness check of a restarted pod
