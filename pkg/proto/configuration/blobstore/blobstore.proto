@@ -318,6 +318,15 @@ message ShardingBlobAccessConfiguration {
     // When all shards have equal specifications (i.e., capacity and
     // bandwidth), every shard may have a weight of one.
     uint32 weight = 2;
+
+    // Hermetiq fork: where this shard's failure domain comes from.
+    // Only used when 'replication' is set, to place an item's two
+    // copies in different failure domains. Unset: the shard is a
+    // failure domain of its own.
+    //
+    // Field numbers from 1000 onward are reserved for the Hermetiq
+    // fork, so that future upstream fields can't collide with them.
+    FailureDomainSourceConfiguration failure_domain = 1001;
   }
 
   // Was 'hash_initialization'.
@@ -337,6 +346,63 @@ message ShardingBlobAccessConfiguration {
 
   // Was 'legacy'.
   reserved 3;
+
+  // Hermetiq fork: when set, every item is stored on two shards, its
+  // homes, and calls use one home when the other fails. The first home
+  // is the shard that upstream's rendezvous hashing picks. The second
+  // is the best-scoring shard in a different failure domain, or the
+  // second-best shard if all shards are in the first home's domain.
+  // Unset keeps upstream behaviour.
+  ShardingReplicationConfiguration replication = 1001;
+}
+
+// Hermetiq fork: where a shard's failure domain comes from.
+message FailureDomainSourceConfiguration {
+  oneof source {
+    // A fixed failure domain name, such as a zone.
+    string name = 1;
+
+    // Ask the storage server through its FailureDomain service. The
+    // client asks every shard when it starts and once a minute
+    // afterwards. A shard's own answer wins; for a shard that doesn't
+    // answer, the domain its peers report is used.
+    buildbarn.configuration.grpc.ClientConfiguration grpc = 2;
+  }
+}
+
+// Hermetiq fork: how a sharding blob access keeps two copies of every
+// item.
+message ShardingReplicationConfiguration {
+  // How long to wait on one home before also asking the other home, or
+  // before giving up on it once the other home has answered. A slow
+  // home is never given up on while the other home can't answer, so
+  // this never turns a slow call that succeeds into a failure. Must be
+  // positive. Recommended value: 5s.
+  google.protobuf.Duration backend_timeout = 1;
+
+  // Background repair of items that lookups and reads find on one home
+  // but not the other. Only the Content Addressable Storage and the
+  // Action Cache are repaired. Unset: this process never repairs.
+  // Frontends set it; schedulers and workers leave it unset.
+  ShardingRepairConfiguration repair = 2;
+}
+
+// Hermetiq fork: limits of the background repair of a sharding blob
+// access that keeps two copies of every item. Every field must be
+// positive.
+message ShardingRepairConfiguration {
+  // Copies waiting for this store in this process. When the queue is
+  // full, new copies are dropped and counted; lookups and reads find
+  // them again later. Recommended value: 100000.
+  uint32 maximum_queue_size = 1;
+
+  // Copies in flight for this store in this process. Recommended
+  // value: 16.
+  uint32 concurrency = 2;
+
+  // Copies in flight from, or into, any one shard, for this store in
+  // this process. Recommended value: 4.
+  uint32 maximum_concurrency_per_shard = 3;
 }
 
 message MirroredBlobAccessConfiguration {

@@ -56,6 +56,19 @@ type LifecycleState struct {
 	config                          *pb.DiagnosticsHTTPServerConfiguration
 	activeSpansReportingHTTPHandler *bb_otel.ActiveSpansReportingHTTPHandler
 	grpcClientFactory               bb_grpc.ClientFactory
+	readinessCheck                  func() bool
+}
+
+// SetReadinessCheck sets the function that decides whether the
+// diagnostics web server's /-/ready endpoint reports the program as
+// ready. Without one, the program is ready once MarkReadyAndWait() is
+// called. It must be called before MarkReadyAndWait().
+//
+// Hermetiq fork: storage servers that keep two copies of every item
+// report themselves ready only once their peers have handed over the
+// items they missed.
+func (ls *LifecycleState) SetReadinessCheck(readinessCheck func() bool) {
+	ls.readinessCheck = readinessCheck
 }
 
 // MarkReadyAndWait can be called to report that the program has started
@@ -67,6 +80,12 @@ func (ls *LifecycleState) MarkReadyAndWait(group program.Group) {
 	if ls.config != nil {
 		router := mux.NewRouter()
 		router.HandleFunc("/-/healthy", func(http.ResponseWriter, *http.Request) {})
+		readinessCheck := ls.readinessCheck
+		router.HandleFunc("/-/ready", func(w http.ResponseWriter, r *http.Request) {
+			if readinessCheck != nil && !readinessCheck() {
+				http.Error(w, "Not ready", http.StatusServiceUnavailable)
+			}
+		})
 		if ls.config.EnablePrometheus {
 			router.Handle("/metrics", promhttp.Handler())
 		}

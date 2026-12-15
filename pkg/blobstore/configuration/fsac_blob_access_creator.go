@@ -4,6 +4,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/coder"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcclients"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/sharding"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/digest"
 	"github.com/buildbarn/bb-storage/pkg/grpc"
@@ -62,4 +63,16 @@ func (bac *fsacBlobAccessCreator) NewCustomBlobAccess(terminationGroup program.G
 
 func (fsacBlobAccessCreator) WrapTopLevelBlobAccess(blobAccess blobstore.BlobAccess[*fsac.FileSystemAccessProfile]) blobstore.BlobAccess[*fsac.FileSystemAccessProfile] {
 	return blobAccess
+}
+
+// GetReplicationPolicy implements ReplicationPolicyProvider.
+// FSAC profiles are hints that are rewritten as actions run, so reading
+// one home is enough.
+func (fsacBlobAccessCreator) GetReplicationPolicy() sharding.ReplicationPolicy {
+	return sharding.ReplicationPolicy{ReadBothHomes: false}
+}
+
+// GetGRPCClientFactory implements ReplicationPolicyProvider.
+func (bac *fsacBlobAccessCreator) GetGRPCClientFactory() grpc.ClientFactory {
+	return bac.grpcClientFactory
 }

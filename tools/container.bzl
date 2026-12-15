@@ -2,12 +2,14 @@ load("@rules_img//img:image.bzl", "image_index", "image_manifest")
 load("@rules_img//img:layer.bzl", "image_layer")
 load("@rules_img//img:push.bzl", "image_push")
 
-def multiarch_go_image(name, binary):
+def multiarch_go_image(name, binary, extra_binaries = []):
     """Create a container image with two variants of the given go_binary target.
 
     Args:
         name: resulting image_index target
         binary: label of a go_binary target; it may be transitioned to another architecture
+        extra_binaries: labels of further go_binary targets to place beside
+            the entrypoint in /app, such as helpers for init containers
     """
 
     tar_target = "_{}.tar".format(name)
@@ -17,8 +19,14 @@ def multiarch_go_image(name, binary):
     image_layer(
         name = tar_target,
         srcs = select({
-            "@rules_go//go/platform:linux": {"app/" + binary_name: binary},
-            "@rules_go//go/platform:windows": {"app/{}.exe".format(binary_name): binary},
+            "@rules_go//go/platform:linux": {
+                "app/" + native.package_relative_label(b).name: b
+                for b in [binary] + extra_binaries
+            },
+            "@rules_go//go/platform:windows": {
+                "app/{}.exe".format(native.package_relative_label(b).name): b
+                for b in [binary] + extra_binaries
+            },
         }),
         # Creating parent directories is not recommended
         # as the directory creation during layer extraction shadows layers

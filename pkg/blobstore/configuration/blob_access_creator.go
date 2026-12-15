@@ -6,8 +6,10 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/coder"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/local"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/sharding"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	"github.com/buildbarn/bb-storage/pkg/grpc"
 	"github.com/buildbarn/bb-storage/pkg/program"
 	pb "github.com/buildbarn/bb-storage/pkg/proto/configuration/blobstore"
 )
@@ -18,6 +20,20 @@ import (
 // interface to create the backend of CompletenessCheckingBlobAccess.
 type NestedBlobAccessCreator[T any] interface {
 	NewNestedBlobAccess(configuration *pb.BlobAccessConfiguration, creator BlobAccessCreator[T]) (BlobAccessInfo[T], error)
+}
+
+// ReplicationPolicyProvider is implemented by the BlobAccessCreators of
+// storage types that support storing two copies of every item through
+// a sharding blob access with 'replication' set. It is a separate
+// interface, so that BlobAccessCreators defined outside this package
+// keep compiling; storage types whose creator doesn't implement it
+// refuse 'replication'.
+type ReplicationPolicyProvider interface {
+	GetReplicationPolicy() sharding.ReplicationPolicy
+
+	// GetGRPCClientFactory returns the factory with which to create
+	// clients that ask storage servers for their failure domains.
+	GetGRPCClientFactory() grpc.ClientFactory
 }
 
 // BlobAccessCreator contains a set of methods that are invoked by the

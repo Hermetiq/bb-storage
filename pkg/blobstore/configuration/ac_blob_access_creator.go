@@ -6,6 +6,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore/coder"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/completenesschecking"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcclients"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/sharding"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/cas"
 	"github.com/buildbarn/bb-storage/pkg/clock"
@@ -13,6 +14,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/grpc"
 	"github.com/buildbarn/bb-storage/pkg/program"
 	pb "github.com/buildbarn/bb-storage/pkg/proto/configuration/blobstore"
+	handoff_pb "github.com/buildbarn/bb-storage/pkg/proto/handoff"
 	"github.com/buildbarn/bb-storage/pkg/util"
 
 	"google.golang.org/grpc/codes"
@@ -139,4 +141,19 @@ func (bac *acBlobAccessCreator) WrapTopLevelBlobAccess(blobAccess blobstore.Blob
 		clock.SystemClock,
 		bac.maximumMessageSizeBytes,
 	)
+}
+
+// GetReplicationPolicy implements ReplicationPolicyProvider.
+// The Action Cache has no FindMissing(), so reads ask both homes to find
+// gaps.
+func (acBlobAccessCreator) GetReplicationPolicy() sharding.ReplicationPolicy {
+	return sharding.ReplicationPolicy{
+		ReadBothHomes:      true,
+		HandoffStorageType: handoff_pb.StorageType_ACTION_RESULT,
+	}
+}
+
+// GetGRPCClientFactory implements ReplicationPolicyProvider.
+func (bac *acBlobAccessCreator) GetGRPCClientFactory() grpc.ClientFactory {
+	return bac.grpcClientFactory
 }

@@ -12,15 +12,21 @@ go_library(
         "//pkg/blobstore",
         "//pkg/blobstore/chunk",
         "//pkg/blobstore/configuration",
+        "//pkg/blobstore/grpcclients",
         "//pkg/blobstore/grpcservers",
         "//pkg/builder",
         "//pkg/capabilities",
         "//pkg/cas",
+        "//pkg/clock",
+        "//pkg/failuredomain",
         "//pkg/global",
         "//pkg/grpc",
+        "//pkg/handoff",
         "//pkg/program",
         "//pkg/proto/configuration/bb_storage",
+        "//pkg/proto/failuredomain",
         "//pkg/proto/fsac",
+        "//pkg/proto/handoff",
         "//pkg/proto/icas",
         "//pkg/proto/iscc",
         "//pkg/util",
@@ -44,6 +50,8 @@ go_binary(
 multiarch_go_image(
     name = "bb_storage_container",
     binary = ":bb_storage",
+    # Hermetiq fork: init container helper that reads the node's zone.
+    extra_binaries = ["//cmd/bb_failure_domain_helper"],
 )
 
 container_push_official(

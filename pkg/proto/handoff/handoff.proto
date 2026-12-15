@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package buildbarn.handoff;
+
+import "build/bazel/remote/execution/v2/remote_execution.proto";
+import "google/protobuf/empty.proto";
+
+option go_package = "github.com/buildbarn/bb-storage/pkg/proto/handoff";
+
+// Hermetiq fork: hinted handoff between the storage servers of a
+// sharded storage that keeps two copies of every item.
+//
+// When a client writes an item and only one of the item's two homes
+// stores it, the client asks the home that stored it to hold a hint
+// for the home that missed it. The holder copies the item to the
+// missed home once that home answers again. A storage server that
+// starts reports itself ready only once its peers hold no hints for it.
+service Handoff {
+  // Asks this server to copy items it stores to a shard that missed
+  // them.
+  rpc AddHints(AddHintsRequest) returns (google.protobuf.Empty);
+
+  // How many hints this server holds for a shard. That shard asks
+  // before reporting itself ready.
+  rpc CountHints(CountHintsRequest) returns (CountHintsResponse);
+}
+
+// The kinds of items that are handed off. The Initial Size Class Cache
+// and File System Access Cache aren't handed off, as their records are
+// rewritten as actions run.
+enum StorageType {
+  STORAGE_TYPE_UNSPECIFIED = 0;
+
+  // Chunks of the Content Addressable Storage.
+  CHUNK = 1;
+
+  // Chunk mappings of the Content Addressable Storage.
+  CHUNK_MAPPING = 2;
+
+  // Action results of the Action Cache.
+  ACTION_RESULT = 3;
+}
+
+message AddHintsRequest {
+  // The key of the shard that missed the items, as the clients and the
+  // storage servers' peer list name it.
+  string target_shard_key = 1;
+
+  // The store the items belong to.
+  StorageType storage_type = 2;
+
+  // The instance name of the items.
+  string instance_name = 3;
+
+  // The digest function of the items.
+  build.bazel.remote.execution.v2.DigestFunction.Value digest_function = 4;
+
+  // The items' digests.
+  repeated build.bazel.remote.execution.v2.Digest digests = 5;
+}
+
+message CountHintsRequest {
+  // The key of the shard to count hints for.
+  string target_shard_key = 1;
+}
+
+message CountHintsResponse {
+  // The number of hints held for the shard, including those being
+  // delivered.
+  uint64 hints = 1;
+}

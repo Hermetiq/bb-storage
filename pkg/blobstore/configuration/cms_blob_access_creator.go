@@ -6,6 +6,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore/chunkmappingvalidating"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/coder"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcclients"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/sharding"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	"github.com/buildbarn/bb-storage/pkg/cas"
 	"github.com/buildbarn/bb-storage/pkg/cas/reader"
@@ -13,6 +14,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/grpc"
 	"github.com/buildbarn/bb-storage/pkg/program"
 	pb "github.com/buildbarn/bb-storage/pkg/proto/configuration/blobstore"
+	handoff_pb "github.com/buildbarn/bb-storage/pkg/proto/handoff"
 )
 
 type cmsBlobAccessCreator struct {
@@ -87,4 +89,19 @@ func (bac *cmsBlobAccessCreator) NewCustomBlobAccess(terminationGroup program.Gr
 
 func (cmsBlobAccessCreator) WrapTopLevelBlobAccess(blobAccess blobstore.BlobAccess[chunk.Mapping]) blobstore.BlobAccess[chunk.Mapping] {
 	return blobAccess
+}
+
+// GetReplicationPolicy implements ReplicationPolicyProvider.
+// Chunk mappings are looked up with FindMissing(), so reading one home
+// is enough: lookups find the other home's gaps.
+func (cmsBlobAccessCreator) GetReplicationPolicy() sharding.ReplicationPolicy {
+	return sharding.ReplicationPolicy{
+		ReadBothHomes:      false,
+		HandoffStorageType: handoff_pb.StorageType_CHUNK_MAPPING,
+	}
+}
+
+// GetGRPCClientFactory implements ReplicationPolicyProvider.
+func (bac *cmsBlobAccessCreator) GetGRPCClientFactory() grpc.ClientFactory {
+	return bac.grpcClientFactory
 }
