@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"sync"
 	"testing"
+	"testing/iotest"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/chunk"
@@ -32,6 +33,9 @@ type fakeChunkStorage struct {
 	// When set, Put() waits for it to be closed or for its context
 	// to end.
 	block chan struct{}
+	// When set, decides the result of each Put(), instead of block
+	// and putErr.
+	intercept func(ctx context.Context, d digest.Digest) error
 	// Called with the number of bytes written so far by each Put().
 	onPut func(storedBytes int64)
 }
@@ -59,6 +63,10 @@ func (s *fakeChunkStorage) Put(ctx context.Context, d digest.Digest, c *chunk.Ch
 		s.lock.Unlock()
 	}()
 
+	if s.intercept != nil {
+		block = nil
+		putErr = s.intercept(ctx, d)
+	}
 	if block != nil {
 		select {
 		case <-block:
@@ -271,6 +279,115 @@ func TestReaderPutterFirstFailedWriteFailsUpload(t *testing.T) {
 	require.Contains(t, status.Convert(err).Message(), "Failed to save chunk: Disk on fire")
 	require.Empty(t, chunkMappingStorage.mappings)
 	requirePoolFull(t, rp, testPoolSizeBytes)
+}
+
+// chunksOf returns the chunks that a blob is split into.
+func chunksOf(t *testing.T, data []byte, d digest.Digest) []digest.Digest {
+	rp, _, chunkMappingStorage := newTestReaderPutter(1 << 30)
+	require.NoError(t, rp.PutReader(context.Background(), d, bytes.NewReader(data), testCDCParams))
+	mapping := chunkMappingStorage.mappings[d]
+	return mapping.GetDigests(d.GetInstanceName())
+}
+
+func TestReaderPutterReportsWhyItStopped(t *testing.T) {
+	// Ending an upload cancels its writes that are still in flight.
+	// Their cancellation must not be reported instead of the reason
+	// why the upload ended, as clients only retry some errors.
+	data, d := newTestBlob(t, 1<<20, 6)
+	chunks := chunksOf(t, data, d)
+	waitForCancellation := func(ctx context.Context) error {
+		<-ctx.Done()
+		return util.StatusFromContext(ctx)
+	}
+
+	t.Run("OversizedStream", func(t *testing.T) {
+		// The digest only covers the first batch of chunks, which
+		// is being written when the next chunk is read.
+		rp, chunkStorage, _ := newTestReaderPutter(1 << 30)
+		chunkStorage.intercept = func(ctx context.Context, d digest.Digest) error { return waitForCancellation(ctx) }
+		var sizeBytes int64
+		for _, c := range chunks[:MaximumChunksInFlightPerUpload] {
+			sizeBytes += c.GetSizeBytes()
+		}
+		_, shortDigest := newTestBlob(t, int(sizeBytes), 6)
+
+		err := rp.PutReader(context.Background(), shortDigest, bytes.NewReader(data), testCDCParams)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+		requirePoolFull(t, rp, 1<<30)
+	})
+
+	t.Run("StreamFails", func(t *testing.T) {
+		// The first chunk is still being written when the stream
+		// breaks halfway.
+		rp, chunkStorage, _ := newTestReaderPutter(1 << 30)
+		chunkStorage.intercept = func(ctx context.Context, d digest.Digest) error {
+			if d == chunks[0] {
+				return waitForCancellation(ctx)
+			}
+			return nil
+		}
+		_, longDigest := newTestBlob(t, 2<<20, 6)
+		r := io.MultiReader(bytes.NewReader(data), iotest.ErrReader(status.Error(codes.Unavailable, "Connection lost")))
+
+		err := rp.PutReader(context.Background(), longDigest, r, testCDCParams)
+		require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+		requirePoolFull(t, rp, 1<<30)
+	})
+
+	t.Run("WriteOnItsOwnFails", func(t *testing.T) {
+		// The pool only has room for the first chunk, so the second
+		// is written on its own. That write fails while the first is
+		// still in flight.
+		rp, chunkStorage, _ := newTestReaderPutter(chunks[0].GetSizeBytes())
+		writing := make(chan struct{})
+		chunkStorage.intercept = func(ctx context.Context, d digest.Digest) error {
+			if d == chunks[0] {
+				close(writing)
+				return waitForCancellation(ctx)
+			}
+			<-writing
+			return status.Error(codes.Unavailable, "Pod is stopped")
+		}
+
+		err := rp.PutReader(context.Background(), d, bytes.NewReader(data), testCDCParams)
+		require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+		requirePoolFull(t, rp, chunks[0].GetSizeBytes())
+	})
+}
+
+// countingReader counts the bytes read from it.
+type countingReader struct {
+	r         io.Reader
+	readBytes int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.readBytes += n
+	return n, err
+}
+
+func TestReaderPutterStopsReadingAfterFailedWrite(t *testing.T) {
+	// The pool and the upload's slots have plenty of room, so the
+	// upload never waits for earlier writes. It must still notice that
+	// one failed, instead of reading the rest of the stream first.
+	//
+	// This needs chunks of a realistic size. Small ones are produced so
+	// quickly that the upload does run out of slots, and notices the
+	// failure while waiting for one.
+	const minChunkSizeBytes = 256 << 10
+	rp, chunkStorage, _ := newTestReaderPutter(1 << 30)
+	chunkStorage.putErr = status.Error(codes.Unavailable, "Pod is stopped")
+	data, d := newTestBlob(t, 64<<20, 7)
+
+	r := &countingReader{r: bytes.NewReader(data)}
+	err := rp.PutReader(context.Background(), d, r, &remoteexecution.RepMaxCdcParams{
+		MinChunkSizeBytes: minChunkSizeBytes,
+		HorizonSizeBytes:  8 * minChunkSizeBytes,
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	require.Less(t, r.readBytes, len(data)/2, "Read on after the write failed; %d lookups", len(chunkStorage.findMissingSizes))
+	requirePoolFull(t, rp, 1<<30)
 }
 
 func TestReaderPutterOversizedStreamStopsEarly(t *testing.T) {

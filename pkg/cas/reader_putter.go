@@ -222,23 +222,31 @@ func (rp *readerPutter) PutReader(ctx context.Context, d digest.Digest, r io.Rea
 		}
 	}
 	// fail ends the upload, waiting for the writes in flight to
-	// stop. The first write that failed is reported, as it likely
-	// caused the upload to end.
+	// stop. If a write in the background had already failed, that is
+	// what is reported, as it likely caused the upload to end. Writes
+	// that fail from here on only do so because they are cancelled.
 	fail := func(err error) error {
+		if groupCtx.Err() != nil && ctx.Err() == nil {
+			err = context.Cause(groupCtx)
+		}
 		for _, c := range batch {
 			release(c)
 		}
 		batch = nil
 		cancel()
-		if groupErr := group.Wait(); groupErr != nil {
-			return groupErr
-		}
+		group.Wait()
 		return err
 	}
 
 	chunkDigests := make([]digest.Digest, 0)
 	var offset uint64
 	for {
+		// Stop reading as soon as a write in the background has
+		// failed, or the caller went away.
+		if groupCtx.Err() != nil {
+			return fail(util.StatusFromContext(groupCtx))
+		}
+
 		chunkData, err := chunkReader.ReadNextChunk()
 		if err == io.EOF {
 			break
