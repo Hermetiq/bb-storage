@@ -9,10 +9,12 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/auth"
 	auth_configuration "github.com/buildbarn/bb-storage/pkg/auth/configuration"
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/chunk"
 	blobstore_configuration "github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcservers"
 	"github.com/buildbarn/bb-storage/pkg/builder"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
+	"github.com/buildbarn/bb-storage/pkg/cas"
 	"github.com/buildbarn/bb-storage/pkg/global"
 	bb_grpc "github.com/buildbarn/bb-storage/pkg/grpc"
 	"github.com/buildbarn/bb-storage/pkg/program"
@@ -21,6 +23,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/proto/icas"
 	"github.com/buildbarn/bb-storage/pkg/proto/iscc"
 	"github.com/buildbarn/bb-storage/pkg/util"
+	bb_zstd "github.com/buildbarn/bb-storage/pkg/zstd"
 
 	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
@@ -42,6 +45,9 @@ func main() {
 			return util.StatusWrap(err, "Failed to apply global configuration options")
 		}
 
+		// Create a process-wide ZSTD compression pool.
+		zstdPool := bb_zstd.NewPoolFromConfiguration(configuration.ZstdPool)
+
 		// Providers for data returned by ServerCapabilities.cache_capabilities
 		// as part of the GetCapabilities() call. We permit these calls
 		// if the client is permitted to at least one method against one
@@ -50,35 +56,69 @@ func main() {
 		var cacheCapabilitiesAuthorizers []auth.Authorizer
 
 		// Content Addressable Storage (CAS).
-		var contentAddressableStorageInfo *blobstore_configuration.BlobAccessInfo
-		var contentAddressableStorage blobstore.BlobAccess
-		if configuration.ContentAddressableStorage != nil {
-			info, authorizedBackend, allAuthorizers, err := newScannableBlobAccess(
+		var contentAddressableStorageInfo *blobstore_configuration.ContentAddressableStorageInfo
+		var authorizedChunkStorage blobstore.BlobAccess[*chunk.Chunk]
+		var authorizedChunkMappingStorage blobstore.BlobAccess[chunk.Mapping]
+		var casGetChunkMappingAuthorizer auth.Authorizer
+		var casPutChunkMappingAuthorizer auth.Authorizer
+		var maximumChunkCount int
+		if configuration.ContentAddressableStorageServer != nil {
+			maximumChunkCount = int(configuration.ContentAddressableStorageServer.MaximumChunkCount)
+
+			casInfoValue, err := blobstore_configuration.NewCASFromConfiguration(
 				dependenciesGroup,
-				configuration.ContentAddressableStorage,
-				blobstore_configuration.NewCASBlobAccessCreator(
-					grpcClientFactory,
-					int(configuration.MaximumMessageSizeBytes)),
-				grpcClientFactory)
+				configuration.ContentAddressableStorageServer.ContentAddressableStorage,
+				grpcClientFactory,
+				int(configuration.MaximumMessageSizeBytes),
+			)
 			if err != nil {
 				return util.StatusWrap(err, "Failed to create Content Addressable Storage")
 			}
+			contentAddressableStorageInfo = &casInfoValue
+
+			// Create authorizers.
+			getAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.ContentAddressableStorageServer.GetAuthorizer, dependenciesGroup, grpcClientFactory)
+			if err != nil {
+				return util.StatusWrap(err, "Failed to create Get() authorizer for Content Addressable Storage")
+			}
+			putAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.ContentAddressableStorageServer.PutAuthorizer, dependenciesGroup, grpcClientFactory)
+			if err != nil {
+				return util.StatusWrap(err, "Failed to create Put() authorizer for Content Addressable Storage")
+			}
+			findMissingAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.ContentAddressableStorageServer.FindMissingAuthorizer, dependenciesGroup, grpcClientFactory)
+			if err != nil {
+				return util.StatusWrap(err, "Failed to create FindMissing() authorizer for Content Addressable Storage")
+			}
+
+			// Create authorized versions of the backends.
+			authorizedChunkStorage = blobstore.NewAuthorizingBlobAccess(contentAddressableStorageInfo.ChunkStorage, getAuthorizer, putAuthorizer, findMissingAuthorizer)
+			authorizedChunkMappingStorage = blobstore.NewAuthorizingBlobAccess(contentAddressableStorageInfo.ChunkMappingStorage, getAuthorizer, putAuthorizer, findMissingAuthorizer)
+			casGetChunkMappingAuthorizer = getAuthorizer
+			casPutChunkMappingAuthorizer = putAuthorizer
+			// Create the Chunk Storage (CS).
 			cacheCapabilitiesProviders = append(
 				cacheCapabilitiesProviders,
-				info.BlobAccess,
+				contentAddressableStorageInfo.ChunkStorage,
 				capabilities.NewStaticProvider(&remoteexecution.ServerCapabilities{
 					CacheCapabilities: &remoteexecution.CacheCapabilities{
 						SupportedCompressors: configuration.SupportedCompressors,
+						// BatchUpdateBlobs() decompresses and
+						// validates any compressor listed in
+						// supported_compressors, and
+						// BatchReadBlobs() honors
+						// acceptable_compressors, so the same
+						// set applies to the batch operations.
+						SupportedBatchUpdateCompressors: configuration.SupportedCompressors,
+						SpliceBlobSupport:               true,
+						SplitBlobSupport:                true,
 					},
 				}),
 			)
-			cacheCapabilitiesAuthorizers = append(cacheCapabilitiesAuthorizers, allAuthorizers...)
-			contentAddressableStorageInfo = &info
-			contentAddressableStorage = authorizedBackend
+			cacheCapabilitiesAuthorizers = append(cacheCapabilitiesAuthorizers, getAuthorizer, putAuthorizer, findMissingAuthorizer)
 		}
 
 		// Action Cache (AC).
-		var actionCache blobstore.BlobAccess
+		var actionCache blobstore.BlobAccess[*remoteexecution.ActionResult]
 		if configuration.ActionCache != nil {
 			info, authorizedBackend, allAuthorizers, putAuthorizer, err := newNonScannableBlobAccess(
 				dependenciesGroup,
@@ -88,27 +128,31 @@ func main() {
 					grpcClientFactory,
 					int(configuration.MaximumMessageSizeBytes),
 				),
-				grpcClientFactory)
+				grpcClientFactory,
+			)
 			if err != nil {
 				return util.StatusWrap(err, "Failed to create Action Cache")
 			}
 			cacheCapabilitiesProviders = append(
 				cacheCapabilitiesProviders,
-				capabilities.NewActionCacheUpdateEnabledClearingProvider(info.BlobAccess, putAuthorizer))
+				capabilities.NewActionCacheUpdateEnabledClearingProvider(info.BlobAccess, putAuthorizer),
+			)
 			cacheCapabilitiesAuthorizers = append(cacheCapabilitiesAuthorizers, allAuthorizers...)
 			actionCache = authorizedBackend
 		}
 
 		// Buildbarn extension: Indirect Content Addressable Storage (ICAS).
-		var indirectContentAddressableStorage blobstore.BlobAccess
+		var indirectContentAddressableStorage blobstore.BlobAccess[*icas.Reference]
 		if configuration.IndirectContentAddressableStorage != nil {
 			_, authorizedBackend, _, err := newScannableBlobAccess(
 				dependenciesGroup,
 				configuration.IndirectContentAddressableStorage,
 				blobstore_configuration.NewICASBlobAccessCreator(
 					grpcClientFactory,
-					int(configuration.MaximumMessageSizeBytes)),
-				grpcClientFactory)
+					int(configuration.MaximumMessageSizeBytes),
+				),
+				grpcClientFactory,
+			)
 			if err != nil {
 				return util.StatusWrap(err, "Failed to create Indirect Content Addressable Storage")
 			}
@@ -116,15 +160,17 @@ func main() {
 		}
 
 		// Buildbarn extension: Initial Size Class Cache (ISCC).
-		var initialSizeClassCache blobstore.BlobAccess
+		var initialSizeClassCache blobstore.BlobAccess[*iscc.PreviousExecutionStats]
 		if configuration.InitialSizeClassCache != nil {
 			_, authorizedBackend, _, _, err := newNonScannableBlobAccess(
 				dependenciesGroup,
 				configuration.InitialSizeClassCache,
 				blobstore_configuration.NewISCCBlobAccessCreator(
 					grpcClientFactory,
-					int(configuration.MaximumMessageSizeBytes)),
-				grpcClientFactory)
+					int(configuration.MaximumMessageSizeBytes),
+				),
+				grpcClientFactory,
+			)
 			if err != nil {
 				return util.StatusWrap(err, "Failed to create Initial Size Class Cache")
 			}
@@ -132,15 +178,17 @@ func main() {
 		}
 
 		// Buildbarn extension: File System Access Cache (FSAC).
-		var fileSystemAccessCache blobstore.BlobAccess
+		var fileSystemAccessCache blobstore.BlobAccess[*fsac.FileSystemAccessProfile]
 		if configuration.FileSystemAccessCache != nil {
 			_, authorizedBackend, _, _, err := newNonScannableBlobAccess(
 				dependenciesGroup,
 				configuration.FileSystemAccessCache,
 				blobstore_configuration.NewFSACBlobAccessCreator(
 					grpcClientFactory,
-					int(configuration.MaximumMessageSizeBytes)),
-				grpcClientFactory)
+					int(configuration.MaximumMessageSizeBytes),
+				),
+				grpcClientFactory,
+			)
 			if err != nil {
 				return util.StatusWrap(err, "Failed to create File System Access Cache")
 			}
@@ -153,7 +201,9 @@ func main() {
 				capabilitiesProviders,
 				capabilities.NewAuthorizingProvider(
 					capabilities.NewMergingProvider(cacheCapabilitiesProviders),
-					auth.NewAnyAuthorizer(cacheCapabilitiesAuthorizers)))
+					auth.NewAnyAuthorizer(cacheCapabilitiesAuthorizers),
+				),
+			)
 		}
 
 		// Create a demultiplexing build queue that forwards traffic to
@@ -175,45 +225,63 @@ func main() {
 		if err := bb_grpc.NewServersFromConfigurationAndServe(
 			configuration.GrpcServers,
 			func(s grpc.ServiceRegistrar) {
-				if contentAddressableStorage != nil {
+				if authorizedChunkStorage != nil {
+					contentAddressableStorageServer := grpcservers.NewContentAddressableStorageServer(
+						authorizedChunkStorage,
+						authorizedChunkMappingStorage,
+						contentAddressableStorageInfo.CDCParametersFetcher,
+						cas.NewReaderPutter(authorizedChunkStorage, authorizedChunkMappingStorage),
+						casGetChunkMappingAuthorizer,
+						casPutChunkMappingAuthorizer,
+						configuration.MaximumMessageSizeBytes,
+						maximumChunkCount,
+					)
 					remoteexecution.RegisterContentAddressableStorageServer(
 						s,
-						grpcservers.NewContentAddressableStorageServer(
-							contentAddressableStorage,
-							configuration.MaximumMessageSizeBytes))
+						contentAddressableStorageServer,
+					)
 					bytestream.RegisterByteStreamServer(
 						s,
 						grpcservers.NewByteStreamServer(
-							contentAddressableStorage,
-							1<<16))
+							authorizedChunkStorage,
+							authorizedChunkMappingStorage,
+							contentAddressableStorageInfo.CDCParametersFetcher,
+							zstdPool,
+							cas.NewReaderPutter(authorizedChunkStorage, authorizedChunkMappingStorage),
+						),
+					)
 				}
 				if actionCache != nil {
 					remoteexecution.RegisterActionCacheServer(
 						s,
 						grpcservers.NewActionCacheServer(
 							actionCache,
-							int(configuration.MaximumMessageSizeBytes)))
+						),
+					)
 				}
 				if indirectContentAddressableStorage != nil {
 					icas.RegisterIndirectContentAddressableStorageServer(
 						s,
 						grpcservers.NewIndirectContentAddressableStorageServer(
 							indirectContentAddressableStorage,
-							int(configuration.MaximumMessageSizeBytes)))
+						),
+					)
 				}
 				if initialSizeClassCache != nil {
 					iscc.RegisterInitialSizeClassCacheServer(
 						s,
 						grpcservers.NewInitialSizeClassCacheServer(
 							initialSizeClassCache,
-							int(configuration.MaximumMessageSizeBytes)))
+						),
+					)
 				}
 				if fileSystemAccessCache != nil {
 					fsac.RegisterFileSystemAccessCacheServer(
 						s,
 						grpcservers.NewFileSystemAccessCacheServer(
 							fileSystemAccessCache,
-							int(configuration.MaximumMessageSizeBytes)))
+						),
+					)
 				}
 				if buildQueue != nil {
 					remoteexecution.RegisterExecutionServer(s, buildQueue)
@@ -224,13 +292,15 @@ func main() {
 						capabilities.NewStaticProvider(&remoteexecution.ServerCapabilities{
 							DeprecatedApiVersion: &semver.SemVer{Major: 2, Minor: 0},
 							LowApiVersion:        &semver.SemVer{Major: 2, Minor: 0},
-							HighApiVersion:       &semver.SemVer{Major: 2, Minor: 11},
+							HighApiVersion:       &semver.SemVer{Major: 2, Minor: 12},
 						}),
 					)
 					remoteexecution.RegisterCapabilitiesServer(
 						s,
 						capabilities.NewServer(
-							capabilities.NewMergingProvider(capabilitiesProviders)))
+							capabilities.NewMergingProvider(capabilitiesProviders),
+						),
+					)
 				}
 			},
 			siblingsGroup,
@@ -244,19 +314,19 @@ func main() {
 	})
 }
 
-func newNonScannableBlobAccess(dependenciesGroup program.Group, configuration *bb_storage.NonScannableBlobAccessConfiguration, creator blobstore_configuration.BlobAccessCreator, grpcClientFactory bb_grpc.ClientFactory) (blobstore_configuration.BlobAccessInfo, blobstore.BlobAccess, []auth.Authorizer, auth.Authorizer, error) {
+func newNonScannableBlobAccess[T any](dependenciesGroup program.Group, configuration *bb_storage.NonScannableBlobAccessConfiguration, creator blobstore_configuration.BlobAccessCreator[T], grpcClientFactory bb_grpc.ClientFactory) (blobstore_configuration.BlobAccessInfo[T], blobstore.BlobAccess[T], []auth.Authorizer, auth.Authorizer, error) {
 	info, err := blobstore_configuration.NewBlobAccessFromConfiguration(dependenciesGroup, configuration.Backend, creator)
 	if err != nil {
-		return blobstore_configuration.BlobAccessInfo{}, nil, nil, nil, err
+		return blobstore_configuration.BlobAccessInfo[T]{}, nil, nil, nil, err
 	}
 
 	getAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.GetAuthorizer, dependenciesGroup, grpcClientFactory)
 	if err != nil {
-		return blobstore_configuration.BlobAccessInfo{}, nil, nil, nil, util.StatusWrap(err, "Failed to create Get() authorizer")
+		return blobstore_configuration.BlobAccessInfo[T]{}, nil, nil, nil, util.StatusWrap(err, "Failed to create Get() authorizer")
 	}
 	putAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.PutAuthorizer, dependenciesGroup, grpcClientFactory)
 	if err != nil {
-		return blobstore_configuration.BlobAccessInfo{}, nil, nil, nil, util.StatusWrap(err, "Failed to create Put() authorizer")
+		return blobstore_configuration.BlobAccessInfo[T]{}, nil, nil, nil, util.StatusWrap(err, "Failed to create Put() authorizer")
 	}
 
 	return info,
@@ -266,23 +336,23 @@ func newNonScannableBlobAccess(dependenciesGroup program.Group, configuration *b
 		nil
 }
 
-func newScannableBlobAccess(dependenciesGroup program.Group, configuration *bb_storage.ScannableBlobAccessConfiguration, creator blobstore_configuration.BlobAccessCreator, grpcClientFactory bb_grpc.ClientFactory) (blobstore_configuration.BlobAccessInfo, blobstore.BlobAccess, []auth.Authorizer, error) {
+func newScannableBlobAccess[T any](dependenciesGroup program.Group, configuration *bb_storage.ScannableBlobAccessConfiguration, creator blobstore_configuration.BlobAccessCreator[T], grpcClientFactory bb_grpc.ClientFactory) (blobstore_configuration.BlobAccessInfo[T], blobstore.BlobAccess[T], []auth.Authorizer, error) {
 	info, err := blobstore_configuration.NewBlobAccessFromConfiguration(dependenciesGroup, configuration.Backend, creator)
 	if err != nil {
-		return blobstore_configuration.BlobAccessInfo{}, nil, nil, err
+		return blobstore_configuration.BlobAccessInfo[T]{}, nil, nil, err
 	}
 
 	getAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.GetAuthorizer, dependenciesGroup, grpcClientFactory)
 	if err != nil {
-		return blobstore_configuration.BlobAccessInfo{}, nil, nil, util.StatusWrap(err, "Failed to create Get() authorizer")
+		return blobstore_configuration.BlobAccessInfo[T]{}, nil, nil, util.StatusWrap(err, "Failed to create Get() authorizer")
 	}
 	putAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.PutAuthorizer, dependenciesGroup, grpcClientFactory)
 	if err != nil {
-		return blobstore_configuration.BlobAccessInfo{}, nil, nil, util.StatusWrap(err, "Failed to create Put() authorizer")
+		return blobstore_configuration.BlobAccessInfo[T]{}, nil, nil, util.StatusWrap(err, "Failed to create Put() authorizer")
 	}
 	findMissingAuthorizer, err := auth_configuration.DefaultAuthorizerFactory.NewAuthorizerFromConfiguration(configuration.FindMissingAuthorizer, dependenciesGroup, grpcClientFactory)
 	if err != nil {
-		return blobstore_configuration.BlobAccessInfo{}, nil, nil, util.StatusWrap(err, "Failed to create FindMissing() authorizer")
+		return blobstore_configuration.BlobAccessInfo[T]{}, nil, nil, util.StatusWrap(err, "Failed to create FindMissing() authorizer")
 	}
 
 	return info,

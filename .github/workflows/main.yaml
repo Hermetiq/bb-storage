@@ -2,6 +2,11 @@
    "jobs": {
       "build_and_test": {
          "name": "build_and_test ${{ matrix.host.os }}",
+         "permissions": {
+            "contents": "read",
+            "id-token": "write",
+            "packages": "write"
+         },
          "runs-on": "${{ matrix.host.os }}",
          "steps": [
             {
@@ -21,12 +26,12 @@
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'linux_amd64'",
                "name": "linux_amd64: build${{ matrix.host.platform_name == 'linux_amd64' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'linux_amd64' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:linux_amd64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'linux_amd64' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64 //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_amd64: copy bb_copy",
-               "run": "rm -f bb_copy && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_amd64 //cmd/bb_copy $(pwd)/bb_copy"
+               "run": "rm -f bb_copy.linux_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64 //cmd/bb_copy $(pwd)/bb_copy.linux_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -34,27 +39,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.linux_amd64",
-                  "path": "bb_copy"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_amd64: copy bb_replicator",
-               "run": "rm -f bb_replicator && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_amd64 //cmd/bb_replicator $(pwd)/bb_replicator"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_amd64: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.linux_amd64",
-                  "path": "bb_replicator"
+                  "path": "bb_copy.linux_amd64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_amd64: copy bb_storage",
-               "run": "rm -f bb_storage && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_amd64 //cmd/bb_storage $(pwd)/bb_storage"
+               "run": "rm -f bb_storage.linux_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64 //cmd/bb_storage $(pwd)/bb_storage.linux_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -62,13 +53,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.linux_amd64",
-                  "path": "bb_storage"
+                  "path": "bb_storage.linux_amd64"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.linux_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.linux_amd64"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.linux_amd64",
+                  "path": "partition_ephemeral_disks.linux_amd64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_amd64: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap"
+               "run": "rm -f sync_jwks_to_configmap.linux_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.linux_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -76,18 +81,79 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.linux_amd64",
-                  "path": "sync_jwks_to_configmap"
+                  "path": "sync_jwks_to_configmap.linux_amd64"
+               }
+            },
+            {
+               "if": "matrix.host.cross_compile || matrix.host.platform_name == 'linux_amd64_v3'",
+               "name": "linux_amd64_v3: build${{ matrix.host.platform_name == 'linux_amd64_v3' && ' and test' || '' }}",
+               "run": "bazel ${{ matrix.host.platform_name == 'linux_amd64_v3' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64_v3 //..."
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: copy bb_copy",
+               "run": "rm -f bb_copy.linux_amd64_v3 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64_v3 //cmd/bb_copy $(pwd)/bb_copy.linux_amd64_v3"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: upload bb_copy",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "bb_copy.linux_amd64_v3",
+                  "path": "bb_copy.linux_amd64_v3"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: copy bb_storage",
+               "run": "rm -f bb_storage.linux_amd64_v3 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64_v3 //cmd/bb_storage $(pwd)/bb_storage.linux_amd64_v3"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: upload bb_storage",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "bb_storage.linux_amd64_v3",
+                  "path": "bb_storage.linux_amd64_v3"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.linux_amd64_v3 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64_v3 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.linux_amd64_v3"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.linux_amd64_v3",
+                  "path": "partition_ephemeral_disks.linux_amd64_v3"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: copy sync_jwks_to_configmap",
+               "run": "rm -f sync_jwks_to_configmap.linux_amd64_v3 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_amd64_v3 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.linux_amd64_v3"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_amd64_v3: upload sync_jwks_to_configmap",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "sync_jwks_to_configmap.linux_amd64_v3",
+                  "path": "sync_jwks_to_configmap.linux_amd64_v3"
                }
             },
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'linux_386'",
                "name": "linux_386: build${{ matrix.host.platform_name == 'linux_amd64' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'linux_amd64' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:linux_386 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'linux_amd64' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_386 //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_386: copy bb_copy",
-               "run": "rm -f bb_copy && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_386 //cmd/bb_copy $(pwd)/bb_copy"
+               "run": "rm -f bb_copy.linux_386 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_386 //cmd/bb_copy $(pwd)/bb_copy.linux_386"
             },
             {
                "if": "matrix.host.upload",
@@ -95,27 +161,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.linux_386",
-                  "path": "bb_copy"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_386: copy bb_replicator",
-               "run": "rm -f bb_replicator && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_386 //cmd/bb_replicator $(pwd)/bb_replicator"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_386: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.linux_386",
-                  "path": "bb_replicator"
+                  "path": "bb_copy.linux_386"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_386: copy bb_storage",
-               "run": "rm -f bb_storage && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_386 //cmd/bb_storage $(pwd)/bb_storage"
+               "run": "rm -f bb_storage.linux_386 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_386 //cmd/bb_storage $(pwd)/bb_storage.linux_386"
             },
             {
                "if": "matrix.host.upload",
@@ -123,13 +175,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.linux_386",
-                  "path": "bb_storage"
+                  "path": "bb_storage.linux_386"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_386: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.linux_386 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_386 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.linux_386"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_386: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.linux_386",
+                  "path": "partition_ephemeral_disks.linux_386"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_386: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_386 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap"
+               "run": "rm -f sync_jwks_to_configmap.linux_386 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_386 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.linux_386"
             },
             {
                "if": "matrix.host.upload",
@@ -137,18 +203,18 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.linux_386",
-                  "path": "sync_jwks_to_configmap"
+                  "path": "sync_jwks_to_configmap.linux_386"
                }
             },
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'linux_arm'",
                "name": "linux_arm: build${{ matrix.host.platform_name == 'linux_arm' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'linux_arm' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:linux_arm --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'linux_arm' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_arm: copy bb_copy",
-               "run": "rm -f bb_copy && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm //cmd/bb_copy $(pwd)/bb_copy"
+               "run": "rm -f bb_copy.linux_arm && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm //cmd/bb_copy $(pwd)/bb_copy.linux_arm"
             },
             {
                "if": "matrix.host.upload",
@@ -156,27 +222,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.linux_arm",
-                  "path": "bb_copy"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_arm: copy bb_replicator",
-               "run": "rm -f bb_replicator && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm //cmd/bb_replicator $(pwd)/bb_replicator"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_arm: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.linux_arm",
-                  "path": "bb_replicator"
+                  "path": "bb_copy.linux_arm"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_arm: copy bb_storage",
-               "run": "rm -f bb_storage && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm //cmd/bb_storage $(pwd)/bb_storage"
+               "run": "rm -f bb_storage.linux_arm && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm //cmd/bb_storage $(pwd)/bb_storage.linux_arm"
             },
             {
                "if": "matrix.host.upload",
@@ -184,13 +236,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.linux_arm",
-                  "path": "bb_storage"
+                  "path": "bb_storage.linux_arm"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_arm: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.linux_arm && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.linux_arm"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_arm: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.linux_arm",
+                  "path": "partition_ephemeral_disks.linux_arm"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_arm: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap"
+               "run": "rm -f sync_jwks_to_configmap.linux_arm && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.linux_arm"
             },
             {
                "if": "matrix.host.upload",
@@ -198,18 +264,18 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.linux_arm",
-                  "path": "sync_jwks_to_configmap"
+                  "path": "sync_jwks_to_configmap.linux_arm"
                }
             },
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'linux_arm64'",
                "name": "linux_arm64: build${{ matrix.host.platform_name == 'linux_arm64' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'linux_arm64' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:linux_arm64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'linux_arm64' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm64 //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_arm64: copy bb_copy",
-               "run": "rm -f bb_copy && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm64 //cmd/bb_copy $(pwd)/bb_copy"
+               "run": "rm -f bb_copy.linux_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm64 //cmd/bb_copy $(pwd)/bb_copy.linux_arm64"
             },
             {
                "if": "matrix.host.upload",
@@ -217,27 +283,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.linux_arm64",
-                  "path": "bb_copy"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_arm64: copy bb_replicator",
-               "run": "rm -f bb_replicator && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm64 //cmd/bb_replicator $(pwd)/bb_replicator"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "linux_arm64: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.linux_arm64",
-                  "path": "bb_replicator"
+                  "path": "bb_copy.linux_arm64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_arm64: copy bb_storage",
-               "run": "rm -f bb_storage && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm64 //cmd/bb_storage $(pwd)/bb_storage"
+               "run": "rm -f bb_storage.linux_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm64 //cmd/bb_storage $(pwd)/bb_storage.linux_arm64"
             },
             {
                "if": "matrix.host.upload",
@@ -245,13 +297,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.linux_arm64",
-                  "path": "bb_storage"
+                  "path": "bb_storage.linux_arm64"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_arm64: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.linux_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm64 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.linux_arm64"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "linux_arm64: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.linux_arm64",
+                  "path": "partition_ephemeral_disks.linux_arm64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "linux_arm64: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap && bazel run --run_under cp --platforms=@rules_go//go/toolchain:linux_arm64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap"
+               "run": "rm -f sync_jwks_to_configmap.linux_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:linux_arm64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.linux_arm64"
             },
             {
                "if": "matrix.host.upload",
@@ -259,18 +325,18 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.linux_arm64",
-                  "path": "sync_jwks_to_configmap"
+                  "path": "sync_jwks_to_configmap.linux_arm64"
                }
             },
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'darwin_amd64'",
                "name": "darwin_amd64: build${{ matrix.host.platform_name == 'darwin_amd64' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'darwin_amd64' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:darwin_amd64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'darwin_amd64' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_amd64 //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "darwin_amd64: copy bb_copy",
-               "run": "rm -f bb_copy && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_amd64 //cmd/bb_copy $(pwd)/bb_copy"
+               "run": "rm -f bb_copy.darwin_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_amd64 //cmd/bb_copy $(pwd)/bb_copy.darwin_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -278,27 +344,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.darwin_amd64",
-                  "path": "bb_copy"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "darwin_amd64: copy bb_replicator",
-               "run": "rm -f bb_replicator && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_amd64 //cmd/bb_replicator $(pwd)/bb_replicator"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "darwin_amd64: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.darwin_amd64",
-                  "path": "bb_replicator"
+                  "path": "bb_copy.darwin_amd64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "darwin_amd64: copy bb_storage",
-               "run": "rm -f bb_storage && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_amd64 //cmd/bb_storage $(pwd)/bb_storage"
+               "run": "rm -f bb_storage.darwin_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_amd64 //cmd/bb_storage $(pwd)/bb_storage.darwin_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -306,13 +358,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.darwin_amd64",
-                  "path": "bb_storage"
+                  "path": "bb_storage.darwin_amd64"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "darwin_amd64: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.darwin_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_amd64 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.darwin_amd64"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "darwin_amd64: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.darwin_amd64",
+                  "path": "partition_ephemeral_disks.darwin_amd64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "darwin_amd64: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap"
+               "run": "rm -f sync_jwks_to_configmap.darwin_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.darwin_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -320,18 +386,18 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.darwin_amd64",
-                  "path": "sync_jwks_to_configmap"
+                  "path": "sync_jwks_to_configmap.darwin_amd64"
                }
             },
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'darwin_arm64'",
                "name": "darwin_arm64: build${{ matrix.host.platform_name == 'darwin_arm64' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'darwin_arm64' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:darwin_arm64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'darwin_arm64' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_arm64 //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "darwin_arm64: copy bb_copy",
-               "run": "rm -f bb_copy && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_arm64 //cmd/bb_copy $(pwd)/bb_copy"
+               "run": "rm -f bb_copy.darwin_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_arm64 //cmd/bb_copy $(pwd)/bb_copy.darwin_arm64"
             },
             {
                "if": "matrix.host.upload",
@@ -339,27 +405,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.darwin_arm64",
-                  "path": "bb_copy"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "darwin_arm64: copy bb_replicator",
-               "run": "rm -f bb_replicator && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_arm64 //cmd/bb_replicator $(pwd)/bb_replicator"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "darwin_arm64: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.darwin_arm64",
-                  "path": "bb_replicator"
+                  "path": "bb_copy.darwin_arm64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "darwin_arm64: copy bb_storage",
-               "run": "rm -f bb_storage && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_arm64 //cmd/bb_storage $(pwd)/bb_storage"
+               "run": "rm -f bb_storage.darwin_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_arm64 //cmd/bb_storage $(pwd)/bb_storage.darwin_arm64"
             },
             {
                "if": "matrix.host.upload",
@@ -367,13 +419,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.darwin_arm64",
-                  "path": "bb_storage"
+                  "path": "bb_storage.darwin_arm64"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "darwin_arm64: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.darwin_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_arm64 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.darwin_arm64"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "darwin_arm64: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.darwin_arm64",
+                  "path": "partition_ephemeral_disks.darwin_arm64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "darwin_arm64: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap && bazel run --run_under cp --platforms=@rules_go//go/toolchain:darwin_arm64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap"
+               "run": "rm -f sync_jwks_to_configmap.darwin_arm64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:darwin_arm64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.darwin_arm64"
             },
             {
                "if": "matrix.host.upload",
@@ -381,18 +447,18 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.darwin_arm64",
-                  "path": "sync_jwks_to_configmap"
+                  "path": "sync_jwks_to_configmap.darwin_arm64"
                }
             },
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'freebsd_amd64'",
                "name": "freebsd_amd64: build${{ matrix.host.platform_name == 'freebsd_amd64' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'freebsd_amd64' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:freebsd_amd64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'freebsd_amd64' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:freebsd_amd64 //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "freebsd_amd64: copy bb_copy",
-               "run": "rm -f bb_copy && bazel run --run_under cp --platforms=@rules_go//go/toolchain:freebsd_amd64 //cmd/bb_copy $(pwd)/bb_copy"
+               "run": "rm -f bb_copy.freebsd_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:freebsd_amd64 //cmd/bb_copy $(pwd)/bb_copy.freebsd_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -400,27 +466,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.freebsd_amd64",
-                  "path": "bb_copy"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "freebsd_amd64: copy bb_replicator",
-               "run": "rm -f bb_replicator && bazel run --run_under cp --platforms=@rules_go//go/toolchain:freebsd_amd64 //cmd/bb_replicator $(pwd)/bb_replicator"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "freebsd_amd64: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.freebsd_amd64",
-                  "path": "bb_replicator"
+                  "path": "bb_copy.freebsd_amd64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "freebsd_amd64: copy bb_storage",
-               "run": "rm -f bb_storage && bazel run --run_under cp --platforms=@rules_go//go/toolchain:freebsd_amd64 //cmd/bb_storage $(pwd)/bb_storage"
+               "run": "rm -f bb_storage.freebsd_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:freebsd_amd64 //cmd/bb_storage $(pwd)/bb_storage.freebsd_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -428,13 +480,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.freebsd_amd64",
-                  "path": "bb_storage"
+                  "path": "bb_storage.freebsd_amd64"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "freebsd_amd64: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.freebsd_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:freebsd_amd64 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.freebsd_amd64"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "freebsd_amd64: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.freebsd_amd64",
+                  "path": "partition_ephemeral_disks.freebsd_amd64"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "freebsd_amd64: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap && bazel run --run_under cp --platforms=@rules_go//go/toolchain:freebsd_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap"
+               "run": "rm -f sync_jwks_to_configmap.freebsd_amd64 && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:freebsd_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.freebsd_amd64"
             },
             {
                "if": "matrix.host.upload",
@@ -442,18 +508,18 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.freebsd_amd64",
-                  "path": "sync_jwks_to_configmap"
+                  "path": "sync_jwks_to_configmap.freebsd_amd64"
                }
             },
             {
                "if": "matrix.host.cross_compile || matrix.host.platform_name == 'windows_amd64'",
                "name": "windows_amd64: build${{ matrix.host.platform_name == 'windows_amd64' && ' and test' || '' }}",
-               "run": "bazel ${{ matrix.host.platform_name == 'windows_amd64' && 'test --test_output=errors' || 'build --platforms=@rules_go//go/toolchain:windows_amd64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} //..."
+               "run": "bazel ${{ matrix.host.platform_name == 'windows_amd64' && 'test --test_output=errors' || 'build --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=False' }} --platforms=@com_github_buildbarn_bb_storage//tools/platforms:windows_amd64 //..."
             },
             {
                "if": "matrix.host.upload",
                "name": "windows_amd64: copy bb_copy",
-               "run": "rm -f bb_copy.exe && bazel run --run_under cp --platforms=@rules_go//go/toolchain:windows_amd64 //cmd/bb_copy $(pwd)/bb_copy.exe"
+               "run": "rm -f bb_copy.windows_amd64.exe && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:windows_amd64 //cmd/bb_copy $(pwd)/bb_copy.windows_amd64.exe"
             },
             {
                "if": "matrix.host.upload",
@@ -461,27 +527,13 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_copy.windows_amd64",
-                  "path": "bb_copy.exe"
-               }
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "windows_amd64: copy bb_replicator",
-               "run": "rm -f bb_replicator.exe && bazel run --run_under cp --platforms=@rules_go//go/toolchain:windows_amd64 //cmd/bb_replicator $(pwd)/bb_replicator.exe"
-            },
-            {
-               "if": "matrix.host.upload",
-               "name": "windows_amd64: upload bb_replicator",
-               "uses": "actions/upload-artifact@v4",
-               "with": {
-                  "name": "bb_replicator.windows_amd64",
-                  "path": "bb_replicator.exe"
+                  "path": "bb_copy.windows_amd64.exe"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "windows_amd64: copy bb_storage",
-               "run": "rm -f bb_storage.exe && bazel run --run_under cp --platforms=@rules_go//go/toolchain:windows_amd64 //cmd/bb_storage $(pwd)/bb_storage.exe"
+               "run": "rm -f bb_storage.windows_amd64.exe && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:windows_amd64 //cmd/bb_storage $(pwd)/bb_storage.windows_amd64.exe"
             },
             {
                "if": "matrix.host.upload",
@@ -489,13 +541,27 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "bb_storage.windows_amd64",
-                  "path": "bb_storage.exe"
+                  "path": "bb_storage.windows_amd64.exe"
+               }
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "windows_amd64: copy partition_ephemeral_disks",
+               "run": "rm -f partition_ephemeral_disks.windows_amd64.exe && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:windows_amd64 //cmd/partition_ephemeral_disks $(pwd)/partition_ephemeral_disks.windows_amd64.exe"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "windows_amd64: upload partition_ephemeral_disks",
+               "uses": "actions/upload-artifact@v4",
+               "with": {
+                  "name": "partition_ephemeral_disks.windows_amd64",
+                  "path": "partition_ephemeral_disks.windows_amd64.exe"
                }
             },
             {
                "if": "matrix.host.upload",
                "name": "windows_amd64: copy sync_jwks_to_configmap",
-               "run": "rm -f sync_jwks_to_configmap.exe && bazel run --run_under cp --platforms=@rules_go//go/toolchain:windows_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.exe"
+               "run": "rm -f sync_jwks_to_configmap.windows_amd64.exe && bazel run --run_under cp --platforms=@com_github_buildbarn_bb_storage//tools/platforms:windows_amd64 //cmd/sync_jwks_to_configmap $(pwd)/sync_jwks_to_configmap.windows_amd64.exe"
             },
             {
                "if": "matrix.host.upload",
@@ -503,7 +569,7 @@
                "uses": "actions/upload-artifact@v4",
                "with": {
                   "name": "sync_jwks_to_configmap.windows_amd64",
-                  "path": "sync_jwks_to_configmap.exe"
+                  "path": "sync_jwks_to_configmap.windows_amd64.exe"
                }
             },
             {
@@ -516,23 +582,28 @@
             },
             {
                "if": "matrix.host.upload",
-               "name": "Push container bb_copy:bb_copy",
-               "run": "bazel run --stamp //cmd/bb_copy:bb_copy_container_push"
+               "name": "Clean Bazel cache from previous steps",
+               "run": "bazel clean"
             },
             {
                "if": "matrix.host.upload",
-               "name": "Push container bb_replicator:bb_replicator",
-               "run": "bazel run --stamp //cmd/bb_replicator:bb_replicator_container_push"
+               "name": "Push container bb_copy:bb_copy",
+               "run": "bazel run --stamp --config=sign //cmd/bb_copy:bb_copy_container_push"
             },
             {
                "if": "matrix.host.upload",
                "name": "Push container bb_storage:bb_storage",
-               "run": "bazel run --stamp //cmd/bb_storage:bb_storage_container_push"
+               "run": "bazel run --stamp --config=sign //cmd/bb_storage:bb_storage_container_push"
+            },
+            {
+               "if": "matrix.host.upload",
+               "name": "Push container partition_ephemeral_disks:partition_ephemeral_disks",
+               "run": "bazel run --stamp --config=sign //cmd/partition_ephemeral_disks:partition_ephemeral_disks_container_push"
             },
             {
                "if": "matrix.host.upload",
                "name": "Push container sync_jwks_to_configmap:sync_jwks_to_configmap",
-               "run": "bazel run --stamp //cmd/sync_jwks_to_configmap:sync_jwks_to_configmap_container_push"
+               "run": "bazel run --stamp --config=sign //cmd/sync_jwks_to_configmap:sync_jwks_to_configmap_container_push"
             }
          ],
          "strategy": {
@@ -580,6 +651,73 @@
             {
                "name": "Golint",
                "run": "bazel run @org_golang_x_lint//golint -- -set_exit_status $(pwd)/..."
+            }
+         ]
+      },
+      "publish": {
+         "name": "publish",
+         "needs": [
+            "build_and_test"
+         ],
+         "permissions": {
+            "attestations": "write",
+            "contents": "write",
+            "id-token": "write"
+         },
+         "runs-on": "ubuntu-latest",
+         "steps": [
+            {
+               "name": "Checkout the repository",
+               "uses": "actions/checkout@v4 "
+            },
+            {
+               "name": "Download release artifacts",
+               "uses": "actions/download-artifact@v4",
+               "with": {
+                  "merge-multiple": true,
+                  "path": "assets"
+               }
+            },
+            {
+               "name": "Install syft",
+               "uses": "anchore/sbom-action/download-syft@v0",
+               "with": {
+                  "syft-version": "v1.57.2"
+               }
+            },
+            {
+               "name": "Generate SBOMs",
+               "run": "for f in assets/*; do syft scan \"file:${f}\" -o \"cyclonedx-json=${f}.cdx.json\"; done",
+               "shell": "bash"
+            },
+            {
+               "name": "Calculate shasum",
+               "run": "shasum -a 256 assets/* > sha256"
+            },
+            {
+               "name": "Attest build provenance",
+               "uses": "actions/attest-build-provenance@v4",
+               "with": {
+                  "subject-path": "assets/*"
+               }
+            },
+            {
+               "name": "Set release Git user",
+               "run": "git config --global user.email \"41898282+github-actions[bot]@users.noreply.github.com\"\ngit config --global user.name \"github-actions[bot]\"\n"
+            },
+            {
+               "id": "create_tag",
+               "name": "Generate tag",
+               "run": "BUILD_SCM_REVISION=$(git rev-parse --short HEAD)\nBUILD_SCM_TIMESTAMP=$(TZ=UTC date --date \"@$(git show -s --format=%ct HEAD)\" +%Y%m%dT%H%M%SZ)\nRELEASE_TAG=\"${BUILD_SCM_TIMESTAMP}-${BUILD_SCM_REVISION}\"\ngit tag $RELEASE_TAG\ngit push --follow-tags\necho \"release_tag=$RELEASE_TAG\" >> $GITHUB_OUTPUT\n"
+            },
+            {
+               "name": "Create GitHub release and upload artifacts",
+               "uses": "softprops/action-gh-release@v2",
+               "with": {
+                  "files": "assets/*\nsha256\n",
+                  "make_latest": true,
+                  "tag_name": "${{ steps.create_tag.outputs.release_tag }}"
+               }
             }
          ]
       }

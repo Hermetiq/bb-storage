@@ -1,0 +1,62 @@
+[
+    alias(
+        name = name,
+        actual = "@rules_go//go/toolchain:" + name,
+        visibility = ["//visibility:public"],
+    )
+    for name in [
+        "darwin_amd64",
+        "darwin_arm64",
+        "freebsd_amd64",
+        "freebsd_arm64",
+        "linux_386",
+        "linux_amd64",
+        "linux_arm",
+        "linux_arm64",
+        "windows_amd64",
+    ]
+]
+
+platform(
+    name = "linux_amd64_v3",
+    constraint_values = [
+        "@rules_go//go/constraints/amd64:v3",
+        "@rules_img//img/constraints/amd64:v3",
+    ],
+    parents = ["@rules_go//go/toolchain:linux_amd64"],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "host",
+    constraint_values = [
+        # If any of the @rules_go//go/toolchain:rules_go platforms above are
+        # used as target platform under `bazel test`,
+        # @bazel_tools//tools/test:default_test_toolchain does not match the
+        # default @platforms//host as execution platform because it is missing
+        # @rules_go//go/toolchain:cgo_off constraint.
+        #
+        # See also https://github.com/bazelbuild/bazel/issues/30560.
+        "@rules_go//go/toolchain:cgo_off",
+    ],
+    # The host is not remote.
+    exec_properties = {"no-remote-exec": "true"},
+    parents = ["@platforms//host"],
+    visibility = ["//visibility:public"],
+)
+
+# x86_32 binaries can run on x86_64, at least for Linux.
+toolchain(
+    name = "test_toolchain_running_linux_x86_32_on_x86_64",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_32",
+    ],
+    toolchain = "@bazel_tools//tools/test:empty_toolchain",
+    toolchain_type = "@bazel_tools//tools/test:default_test_toolchain_type",
+    visibility = ["//visibility:private"],
+)
