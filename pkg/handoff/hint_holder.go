@@ -72,9 +72,6 @@ type hintKey struct {
 
 type hintTarget struct {
 	name string
-	// Whether the target is one of this server's peers. Hints for
-	// other targets are held, but never delivered.
-	known bool
 	// Failed delivery attempts of every hint held for the target,
 	// including those being delivered.
 	held map[hintKey]int
@@ -105,9 +102,10 @@ type HintHolder struct {
 	stores       map[handoff_pb.StorageType]Store
 	clock        clock.Clock
 	maximumHints int
+	// This server's peers. Peers are never added or removed.
+	targets map[string]*hintTarget
 
 	lock      sync.Mutex
-	targets   map[string]*hintTarget
 	totalHeld int
 	closed    bool
 	delivered uint64
@@ -144,35 +142,34 @@ func NewHintHolder(stores map[handoff_pb.StorageType]Store, peers []string, cloc
 		failed:         hintHolderHintsTotal.WithLabelValues("failed"),
 	}
 	for _, peer := range peers {
-		h.getTarget(peer).known = true
-	}
-	return h
-}
-
-// getTarget returns the bookkeeping of a target, creating it if
-// needed. The caller must hold the lock, or be the constructor.
-func (h *HintHolder) getTarget(name string) *hintTarget {
-	t, ok := h.targets[name]
-	if !ok {
-		t = &hintTarget{
-			name:  name,
+		t := &hintTarget{
+			name:  peer,
 			held:  map[hintKey]int{},
 			added: make(chan struct{}, 1),
 			asked: make(chan struct{}, 1),
-			gauge: hintHolderHints.WithLabelValues(name),
+			gauge: hintHolderHints.WithLabelValues(peer),
 		}
 		t.gauge.Set(0)
-		h.targets[name] = t
+		h.targets[peer] = t
 	}
-	return t
+	return h
 }
 
 // AddHints asks the holder to copy items to a target that missed them.
 // Items already held for the target are not added again. When the
 // holder is full, new hints are dropped and counted.
+//
+// Hints for a target that isn't a peer are refused, as they can't be
+// delivered. Such a target may be a storage server that was added after
+// this one started. If hints were held for it, it would wait for them
+// forever before reporting itself ready.
 func (h *HintHolder) AddHints(target string, storageType handoff_pb.StorageType, digests []digest.Digest) error {
 	if _, ok := h.stores[storageType]; !ok {
 		return status.Errorf(codes.InvalidArgument, "Storage type %s is not handed off by this server", storageType)
+	}
+	t, ok := h.targets[target]
+	if !ok {
+		return status.Errorf(codes.FailedPrecondition, "Shard %#v is not a peer of this storage server, so hints for it can't be delivered", target)
 	}
 
 	h.lock.Lock()
@@ -180,7 +177,6 @@ func (h *HintHolder) AddHints(target string, storageType handoff_pb.StorageType,
 	if h.closed {
 		return status.Error(codes.Unavailable, "This server is shutting down, and no longer holds hints")
 	}
-	t := h.getTarget(target)
 	addedAny := false
 	for _, blobDigest := range digests {
 		key := hintKey{storageType: storageType, digest: blobDigest}
@@ -452,17 +448,8 @@ func (h *HintHolder) deliverLoop(ctx context.Context, t *hintTarget) {
 // sync completes, the local stores refuse writes, which reading an
 // item from an old block needs.
 func (h *HintHolder) Run(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
-	h.lock.Lock()
-	var known []*hintTarget
-	for _, t := range h.targets {
-		if t.known {
-			known = append(known, t)
-		}
-	}
-	h.lock.Unlock()
-
 	var wg sync.WaitGroup
-	for _, t := range known {
+	for _, t := range h.targets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

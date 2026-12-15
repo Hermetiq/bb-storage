@@ -9,12 +9,14 @@ import (
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/auth"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	bb_grpc "github.com/buildbarn/bb-storage/pkg/grpc"
 	"github.com/buildbarn/bb-storage/pkg/handoff"
 	handoff_pb "github.com/buildbarn/bb-storage/pkg/proto/handoff"
 	"github.com/buildbarn/bb-storage/pkg/testutil"
 	"github.com/stretchr/testify/require"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -93,6 +95,60 @@ func (c fakeHandoffClient) CountHints(ctx context.Context, in *handoff_pb.CountH
 	return &handoff_pb.CountHintsResponse{Hints: hints}, nil
 }
 
+func TestHintsForAddedPodDoNotHoldItBack(t *testing.T) {
+	// A pod is added while this server keeps running with its old peer
+	// list. Clients that know the new pod leave hints for it. This
+	// server can't deliver them, so it must refuse them: if it held
+	// them, the new pod could never become ready after a restart.
+	s := newHolderSetup(t, false, 1)
+	stop := s.run()
+	defer stop()
+	server := handoff.NewServer(s.holder, "self", map[handoff_pb.StorageType]auth.Authorizer{
+		handoff_pb.StorageType_CHUNK: fakeAuthorizer{},
+	})
+	ctx := context.Background()
+	addHints := func(target, name string) error {
+		_, err := server.AddHints(ctx, &handoff_pb.AddHintsRequest{
+			TargetShardKey: target,
+			StorageType:    handoff_pb.StorageType_CHUNK,
+			DigestFunction: remoteexecution.DigestFunction_SHA256,
+			Digests:        []*remoteexecution.Digest{newTestDigest(name).GetProto()},
+		})
+		return err
+	}
+	testutil.RequireEqualStatus(t,
+		status.Error(codes.FailedPrecondition, "Shard \"added\" is not a peer of this storage server, so hints for it can't be delivered"),
+		addHints("added", "for added pod"))
+
+	clock := &manualClock{}
+	rc := handoff.NewReadinessChecker("added", map[string]handoff_pb.HandoffClient{
+		"self": fakeHandoffClient{countHints: func(target string) (uint64, error) {
+			response, err := server.CountHints(ctx, &handoff_pb.CountHintsRequest{TargetShardKey: target})
+			if err != nil {
+				return 0, err
+			}
+			return response.Hints, nil
+		}},
+	}, clock)
+	go rc.Run(ctx, nil, nil)
+	clock.fireTimer(t, 1)
+	require.Eventually(t, rc.IsReady, 5*time.Second, time.Millisecond)
+
+	// The refused hint takes no room from hints that can be delivered.
+	s.peers["a"].setDown(true)
+	require.NoError(t, addHints("a", "for known peer"))
+	require.Equal(t, uint64(1), s.holder.CountHints("a"))
+}
+
+func TestReadyAfterServingOutlastsReconnecting(t *testing.T) {
+	// The longest a client may take to reach a restarted server: one
+	// connection attempt that gets no answer, followed by the backoff
+	// with all of its jitter. A connection attempt may take as long as
+	// the backoff if that is longer.
+	longestBackoff := time.Duration(float64(bb_grpc.MaximumReconnectBackoff) * (1 + backoff.DefaultConfig.Jitter))
+	require.Greater(t, handoff.ReadyAfterServing, max(bb_grpc.MinimumConnectTimeout, longestBackoff)+longestBackoff)
+}
+
 func TestReadinessChecker(t *testing.T) {
 	clock := &manualClock{}
 	var lock sync.Mutex
@@ -122,7 +178,7 @@ func TestReadinessChecker(t *testing.T) {
 		close(done)
 	}()
 
-	// Not ready before the server has served for 15 seconds.
+	// Not ready before the server has served for ReadyAfterServing.
 	require.Eventually(t, func() bool { return clock.timerCount() == 1 }, 5*time.Second, time.Millisecond)
 	require.False(t, rc.IsReady())
 	clock.fireTimer(t, 1)

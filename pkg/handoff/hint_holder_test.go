@@ -372,7 +372,6 @@ func TestHintHolderDrain(t *testing.T) {
 	// in the last moments before a stop.
 	require.NoError(t, s.holder.AddHints("a", handoff_pb.StorageType_CHUNK, toA))
 	require.NoError(t, s.holder.AddHints("b", handoff_pb.StorageType_CHUNK, toB))
-	require.NoError(t, s.holder.AddHints("removed", handoff_pb.StorageType_CHUNK, toB))
 	s.peers["b"].setDown(true)
 
 	failedBefore := counterValue(t, "failed")
@@ -385,8 +384,7 @@ func TestHintHolderDrain(t *testing.T) {
 	}
 	require.Equal(t, uint64(0), s.holder.CountHints("a"))
 	require.Equal(t, uint64(0), s.holder.CountHints("b"))
-	require.Equal(t, uint64(0), s.holder.CountHints("removed"))
-	require.Equal(t, failedBefore+4, counterValue(t, "failed"))
+	require.Equal(t, failedBefore+2, counterValue(t, "failed"))
 
 	// After the drain, the holder refuses new hints.
 	testutil.RequireEqualStatus(t,

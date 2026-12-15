@@ -129,7 +129,7 @@ message ApplicationConfiguration {
   // It also serves the Handoff service: it holds hints for peers that
   // missed writes and copies the items to them once they answer, and
   // at shutdown, for at most 15 seconds, before its final sync. Its
-  // /-/ready endpoint reports ready only once it has served for 15
+  // /-/ready endpoint reports ready only once it has served for 40
   // seconds and no peer holds hints for it. Unset: none of this.
   StoragePeersConfiguration peers = 1002;
 }

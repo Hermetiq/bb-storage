@@ -14,11 +14,16 @@ import (
 
 const (
 	// ReadyAfterServing is how long a storage server serves calls
-	// before it may report itself ready. It is longer than clients'
-	// capped gRPC reconnect backoff, so that every client has
+	// before it may report itself ready, so that every client has
 	// reconnected to it before the next storage server of a rolling
 	// restart is stopped.
-	ReadyAfterServing = 15 * time.Second
+	//
+	// A client may have started connecting to the server's previous
+	// address just before the server moved. If nothing answers there,
+	// it gives up after bb_grpc.MinimumConnectTimeout, and only then
+	// waits out its backoff of bb_grpc.MaximumReconnectBackoff, to
+	// which gRPC adds up to 20%: 32 seconds in all.
+	ReadyAfterServing = 40 * time.Second
 	// CallTimeout bounds each CountHints() call.
 	CallTimeout = 5 * time.Second
 
