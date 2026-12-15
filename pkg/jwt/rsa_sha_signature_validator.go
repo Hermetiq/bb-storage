@@ -30,6 +30,7 @@ func NewRSASHASignatureValidator(key *rsa.PublicKey) SignatureValidator {
 func (sv *rsaSHASignatureValidator) ValidateSignature(algorithm string, keyID *string, headerAndPayload string, signature []byte) bool {
 	var hashType crypto.Hash
 	var hasher hash.Hash
+	var pssOptions *rsa.PSSOptions
 	switch algorithm {
 	case "RS256":
 		hashType = crypto.SHA256
@@ -40,9 +41,25 @@ func (sv *rsaSHASignatureValidator) ValidateSignature(algorithm string, keyID *s
 	case "RS512":
 		hashType = crypto.SHA512
 		hasher = sha512.New()
+	case "PS256":
+		hashType = crypto.SHA256
+		hasher = sha256.New()
+		pssOptions = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256}
+	case "PS384":
+		hashType = crypto.SHA384
+		hasher = sha512.New384()
+		pssOptions = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA384}
+	case "PS512":
+		hashType = crypto.SHA512
+		hasher = sha512.New()
+		pssOptions = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA512}
 	default:
 		return false
 	}
 	hasher.Write([]byte(headerAndPayload))
-	return rsa.VerifyPKCS1v15(sv.key, hashType, hasher.Sum(nil), signature) == nil
+	digest := hasher.Sum(nil)
+	if pssOptions != nil {
+		return rsa.VerifyPSS(sv.key, hashType, digest, signature, pssOptions) == nil
+	}
+	return rsa.VerifyPKCS1v15(sv.key, hashType, digest, signature) == nil
 }

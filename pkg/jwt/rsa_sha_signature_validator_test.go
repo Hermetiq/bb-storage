@@ -1,9 +1,14 @@
 package jwt_test
 
 import (
+	"crypto"
+	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/pem"
+	"hash"
 	"testing"
 
 	"github.com/buildbarn/bb-storage/pkg/jwt"
@@ -276,4 +281,64 @@ mwIDAQAB
 			0x21, 0x5d, 0x0e, 0x9c, 0xf2, 0x7d, 0x07, 0x0f,
 			0x54, 0x13, 0xc7, 0xef, 0xe0, 0x25, 0xec, 0xe5,
 		}))
+}
+
+func TestRSASHASignatureValidator_RSAPSS(t *testing.T) {
+	// Generate a fresh RSA key pair so that we hold the private key
+	// and can create RSA-PSS (PS256/PS384/PS512) signatures ourselves.
+	// The assertions below are relational and hold regardless of the
+	// specific key that is generated.
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	signatureValidator := jwt.NewRSASHASignatureValidator(&key.PublicKey)
+
+	const headerAndPayload = "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0"
+
+	algos := []struct {
+		name     string
+		alg      string
+		pkcs1Alg string
+		hash     crypto.Hash
+		hasher   func() hash.Hash
+	}{
+		{name: "PS256", alg: "PS256", pkcs1Alg: "RS256", hash: crypto.SHA256, hasher: sha256.New},
+		{name: "PS384", alg: "PS384", pkcs1Alg: "RS384", hash: crypto.SHA384, hasher: sha512.New384},
+		{name: "PS512", alg: "PS512", pkcs1Alg: "RS512", hash: crypto.SHA512, hasher: sha512.New},
+	}
+	for _, a := range algos {
+		t.Run(a.name, func(t *testing.T) {
+			hasher := a.hasher()
+			hasher.Write([]byte(headerAndPayload))
+			digest := hasher.Sum(nil)
+			signature, err := rsa.SignPSS(
+				rand.Reader, key, a.hash, digest,
+				&rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: a.hash})
+			require.NoError(t, err)
+
+			// A valid RSA-PSS signature must be accepted.
+			require.True(t, signatureValidator.ValidateSignature(
+				a.alg /* keyID = */, nil, headerAndPayload, signature))
+
+			// A corrupted signature must be rejected.
+			corruptSignature := append([]byte(nil), signature...)
+			corruptSignature[0] ^= 0xff
+			require.False(t, signatureValidator.ValidateSignature(
+				a.alg /* keyID = */, nil, headerAndPayload, corruptSignature))
+
+			// Cross-scheme verification must fail: a PSS signature
+			// must not validate when interpreted as PKCS#1 v1.5.
+			require.False(t, signatureValidator.ValidateSignature(
+				a.pkcs1Alg /* keyID = */, nil, headerAndPayload, signature))
+		})
+	}
+
+	t.Run("PKCS1v15_signature_rejected_as_PSS", func(t *testing.T) {
+		// Cross-scheme verification the other way: a PKCS#1 v1.5
+		// signature must not validate as RSA-PSS.
+		digest := sha256.Sum256([]byte(headerAndPayload))
+		signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		require.NoError(t, err)
+		require.False(t, signatureValidator.ValidateSignature(
+			"PS256" /* keyID = */, nil, headerAndPayload, signature))
+	})
 }
