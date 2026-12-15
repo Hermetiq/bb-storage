@@ -33,12 +33,15 @@ func NewByteStreamServer(blobAccess blobstore.BlobAccess, readChunkSize int) byt
 }
 
 func (s *byteStreamServer) Read(in *bytestream.ReadRequest, out bytestream.ByteStream_ReadServer) error {
-	if in.ReadLimit != 0 {
-		return status.Error(codes.Unimplemented, "This service does not support downloading partial files")
-	}
 	digest, compressor, err := digest.NewDigestFromByteStreamReadPath(in.ResourceName)
 	if err != nil {
 		return err
+	}
+	if in.ReadLimit != 0 {
+		if compressor != remoteexecution.Compressor_IDENTITY {
+			return status.Error(codes.InvalidArgument, "Read limits are not permitted for compressed blobs")
+		}
+		return status.Error(codes.Unimplemented, "This service does not support downloading partial files")
 	}
 	switch compressor {
 	case remoteexecution.Compressor_IDENTITY:
@@ -59,13 +62,26 @@ func (s *byteStreamServer) Read(in *bytestream.ReadRequest, out bytestream.ByteS
 		}
 
 	case remoteexecution.Compressor_ZSTD:
-		b := s.blobAccess.Get(out.Context(), digest)
 		zstdWriter, err := zstd.NewWriter(&readStreamWriter{out: out}, zstd.WithEncoderConcurrency(1))
 		if err != nil {
 			return status.Errorf(codes.Internal, "Failed to create zstd writer: %v", err)
 		}
-		defer zstdWriter.Close()
-		return b.IntoWriter(zstdWriter)
+
+		r := s.blobAccess.Get(out.Context(), digest).ToChunkReader(in.ReadOffset, s.readChunkSize)
+		defer r.Close()
+
+		for {
+			readBuf, readErr := r.Read()
+			if readErr == io.EOF {
+				return zstdWriter.Close()
+			}
+			if readErr != nil {
+				return readErr
+			}
+			if _, err := zstdWriter.Write(readBuf); err != nil {
+				return err
+			}
+		}
 	default:
 		return status.Errorf(codes.Unimplemented, "This service does not support downloading compression type: %s", compressor)
 	}
