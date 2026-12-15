@@ -72,10 +72,8 @@ func TestNewBlockDeviceFromConfigurationFileNegativeSize(t *testing.T) {
 	require.Contains(t, status.Convert(err).Message(), "cannot be memory mapped")
 }
 
-// TestNewBlockDeviceFromConfigurationFileTooLargeForPlatform reproduces
-// the original bug report: on 32-bit platforms (e.g., linux/386,
-// linux/arm) a configured size of several GiB cannot be represented as
-// a positive int. Previously the size was silently truncated, causing
+// TestNewBlockDeviceFromConfigurationFileTooLargeForPlatform checks that
+// 32-bit platforms reject configured sizes that cannot fit in a native int. Previously the size was silently truncated, causing
 // the memory map to cover only a fraction of the device while the full
 // geometry was reported to callers. It must now be rejected at startup
 // with an actionable error.

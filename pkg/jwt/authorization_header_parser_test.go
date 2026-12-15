@@ -255,7 +255,8 @@ func TestAuthorizationHeaderParserEviction(t *testing.T) {
 		jmespath.MustCompile("payload.forbiddenField == null"),
 		jmespath.MustCompile("{\"private\": @.payload}"),
 		2,
-		eviction.NewLRUSet[string]())
+		eviction.NewLRUSet[string](),
+	)
 
 	for i, header := range []string{"Bearer garbage1", "Bearer garbage2", "Bearer garbage3"} {
 		var ok bool
