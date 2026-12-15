@@ -151,13 +151,21 @@ func (ba *chunkMappingValidatingBlobAccess) flattenAndVerifyPresence(ctx context
 	return chunk.NewMappingFromDigests(flattenedDigests, uint64(userChunkMapping.GetSizeBytes()), userChunkMapping.IsValidated())
 }
 
-func (ba *chunkMappingValidatingBlobAccess) findMissingChunksOfMapping(ctx context.Context, d digest.Digest) (digest.Set, error) {
+// isMappingIncomplete returns whether a chunk mapping that FindMissing()
+// reported present can't be served: either the mapping itself is gone,
+// or one of its chunks is.
+func (ba *chunkMappingValidatingBlobAccess) isMappingIncomplete(ctx context.Context, d digest.Digest) (bool, error) {
 	storedChunkMapping, err := ba.BlobAccess.Get(ctx, d)
 	if status.Code(err) == codes.NotFound {
-		return digest.EmptySet, status.Error(codes.Internal, "Chunk mapping was missing after explicitly being reported as not missing by FindMissing")
+		// The mapping vanished between FindMissing() and Get(),
+		// for example because it was evicted, or because the
+		// storage pod that reported it stopped and the item's
+		// other home lacks it. Report it missing, so that the
+		// client uploads it again.
+		return true, nil
 	}
 	if err != nil {
-		return digest.EmptySet, util.StatusWrap(err, "Failed to fetch chunk mapping")
+		return false, util.StatusWrap(err, "Failed to fetch chunk mapping")
 	}
 	builder := digest.NewSetBuilder(storedChunkMapping.Length())
 	for i := range storedChunkMapping.Length() {
@@ -166,7 +174,11 @@ func (ba *chunkMappingValidatingBlobAccess) findMissingChunksOfMapping(ctx conte
 	// TODO: This causes one find missing call per chunk mapping but we
 	// could aggregate these into a single call with a bit of
 	// bookkeeping.
-	return ba.chunkStorage.FindMissing(ctx, builder.Build())
+	missingChunks, err := ba.chunkStorage.FindMissing(ctx, builder.Build())
+	if err != nil {
+		return false, err
+	}
+	return !missingChunks.Empty(), nil
 }
 
 func (ba *chunkMappingValidatingBlobAccess) FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error) {
@@ -178,11 +190,11 @@ func (ba *chunkMappingValidatingBlobAccess) FindMissing(ctx context.Context, dig
 	missings := make([]digest.Set, 1, 1+nonMissingBlobs.Length())
 	missings[0] = missingBlobs
 	for _, d := range nonMissingBlobs.Items() {
-		missingChunks, err := ba.findMissingChunksOfMapping(ctx, d)
+		incomplete, err := ba.isMappingIncomplete(ctx, d)
 		if err != nil {
 			return digest.EmptySet, err
 		}
-		if !missingChunks.Empty() {
+		if incomplete {
 			missings = append(missings, d.ToSingletonSet())
 		}
 	}
