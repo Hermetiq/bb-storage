@@ -10,7 +10,11 @@ import (
 	"testing"
 
 	bb_grpc "github.com/buildbarn/bb-storage/pkg/grpc"
+	"github.com/buildbarn/bb-storage/pkg/testutil"
 	"github.com/stretchr/testify/require"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestPeerTransportCredentials(t *testing.T) {
@@ -44,9 +48,8 @@ func TestPeerTransportCredentials(t *testing.T) {
 
 // TestPeerTransportCredentialsRejectsNonUnixSocket verifies that
 // ServerHandshake rejects connections that were not established over a
-// UNIX socket. On Linux, SO_PEERCRED succeeds on TCP sockets with
-// sentinel values instead of failing; the handshake must still reject
-// the connection.
+// UNIX socket, even though the operating system returns credentials for
+// them.
 func TestPeerTransportCredentialsRejectsNonUnixSocket(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -61,5 +64,5 @@ func TestPeerTransportCredentialsRejectsNonUnixSocket(t *testing.T) {
 	defer serverConn.Close()
 
 	_, _, err = bb_grpc.PeerTransportCredentials.ServerHandshake(serverConn)
-	require.Error(t, err)
+	testutil.RequireEqualStatus(t, status.Error(codes.Unauthenticated, "Connection was established over a tcp socket, while a UNIX socket is required"), err)
 }

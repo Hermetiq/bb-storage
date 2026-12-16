@@ -36,6 +36,13 @@ func (peerTransportCredentials) ClientHandshake(context.Context, string, net.Con
 }
 
 func (peerTransportCredentials) ServerHandshake(conn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	// Reading peer credentials doesn't fail for other kinds of sockets.
+	// For TCP, Linux returns user ID 0xffffffff, while macOS returns
+	// user ID 0, meaning root.
+	if network := conn.LocalAddr().Network(); network != "unix" {
+		return nil, nil, status.Errorf(codes.Unauthenticated, "Connection was established over a %s socket, while a UNIX socket is required", network)
+	}
+
 	// Extract file descriptor of network connection.
 	fileBackedConn, ok := conn.(interface{ File() (*os.File, error) })
 	if !ok {
