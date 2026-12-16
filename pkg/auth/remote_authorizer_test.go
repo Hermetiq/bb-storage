@@ -487,4 +487,111 @@ func TestRemoteAuthorizerSuccess(t *testing.T) {
 			require.NoError(t, errs[0])
 		}
 	})
+
+	// StaleExpiredEntriesAreNotReusedByFollowers reproduces the fail-open bug
+	// where a deduplicated "follower" request, after the "leader"'s remote RPC
+	// failed, woke up and returned the previously cached, already-expired
+	// verdict (e.g. an expired ALLOW, err == nil) without rechecking its
+	// expirationTime and without retrying. The follower must instead retry
+	// the remote call, exactly like when no cache entry is present.
+	t.Run("StaleExpiredEntriesAreNotReusedByFollowers", func(t *testing.T) {
+		client := mock.NewMockClientConnInterface(ctrl)
+		clock := mock.NewMockClock(ctrl)
+
+		authorizer := auth.NewRemoteAuthorizer(
+			client,
+			structpb.NewStringValue("auth-scope"),
+			clock,
+			eviction.NewLRUSet[auth.RemoteAuthorizerCacheKey](),
+			100,
+		)
+		instanceName := util.Must(digest.NewInstanceName("allow"))
+
+		// Phase 1: prime the cache with an ALLOW that expires at t=1001.
+		clock.EXPECT().Now().Return(time.Unix(1000, 0))
+		client.EXPECT().Invoke(
+			authCtx, "/buildbarn.auth.Authorizer/Authorize", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+			proto.Merge(reply.(proto.Message), &auth_pb.AuthorizeResponse{
+				Verdict: &auth_pb.AuthorizeResponse_Allow{
+					Allow: &emptypb.Empty{},
+				},
+				CacheExpirationTime: timestamppb.New(time.Unix(1001, 0)),
+			})
+			return nil
+		})
+		errs := authorizer.Authorize(authCtx, []digest.InstanceName{instanceName})
+		require.Len(t, errs, 1)
+		require.NoError(t, errs[0])
+
+		// Phase 2: the cache entry has expired (now=1002 > 1001). A burst of
+		// concurrent identical requests is issued. The leader's RPC fails
+		// (Unavailable), so the leader stores no fresh cache entry and the
+		// old expired ALLOW remains in cachedResponses. The follower must
+		// not silently reuse that expired ALLOW.
+		clock.EXPECT().Now().Return(time.Unix(1002, 0)).AnyTimes()
+
+		authCalled := make(chan struct{})
+		authRelease := make(chan struct{})
+
+		// First RPC (the leader): blocks until released, then fails.
+		client.EXPECT().Invoke(
+			authCtx, "/buildbarn.auth.Authorizer/Authorize", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+			authCalled <- struct{}{}
+			<-authRelease
+			return status.Error(codes.Unavailable, "Server offline")
+		})
+		// Second RPC (the follower's retry): succeeds with a DENY that is
+		// distinct from the stale ALLOW, so the follower's verdict
+		// unambiguously proves it retried instead of returning the stale.
+		client.EXPECT().Invoke(
+			authCtx, "/buildbarn.auth.Authorizer/Authorize", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+			proto.Merge(reply.(proto.Message), &auth_pb.AuthorizeResponse{
+				Verdict: &auth_pb.AuthorizeResponse_Deny{
+					Deny: "revoked",
+				},
+				CacheExpirationTime: timestamppb.New(time.Unix(1003, 0)),
+			})
+			return nil
+		})
+
+		type result struct{ err error }
+		leaderResult := make(chan result, 1)
+		followerResult := make(chan result, 1)
+
+		go func() {
+			errs := authorizer.Authorize(authCtx, []digest.InstanceName{instanceName})
+			leaderResult <- result{err: errs[0]}
+		}()
+		<-authCalled // The leader's RPC has started; it owns the pending request.
+
+		go func() {
+			errs := authorizer.Authorize(authCtx, []digest.InstanceName{instanceName})
+			followerResult <- result{err: errs[0]}
+		}()
+		// Give the follower a moment to register against the leader's
+		// pending request before releasing the leader.
+		time.Sleep(100 * time.Millisecond)
+
+		close(authRelease)
+
+		leaderErr := <-leaderResult
+		testutil.RequireEqualStatus(
+			t,
+			status.Error(codes.PermissionDenied, "Remote authorization failed: Server offline"),
+			leaderErr.err,
+		)
+
+		followerErr := <-followerResult
+		// With the bug, the follower would return the expired ALLOW
+		// (nil error) and no second RPC would occur. With the fix, the
+		// follower retries and observes the DENY.
+		testutil.RequireEqualStatus(
+			t,
+			status.Error(codes.PermissionDenied, "revoked"),
+			followerErr.err,
+		)
+	})
 }

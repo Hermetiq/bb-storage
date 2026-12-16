@@ -85,7 +85,7 @@ func (ba *chunkMappingValidatingBlobAccess) Put(ctx context.Context, d digest.Di
 	// Storage.
 	value, err = ba.flattenAndVerifyPresence(ctx, params, d.GetInstanceName(), value)
 	if err != nil {
-		return status.Error(codes.NotFound, "At least one chunk is missing from storage")
+		return err
 	}
 	match, err := ba.matchesStoredChunkMapping(ctx, d, value)
 	if err != nil {

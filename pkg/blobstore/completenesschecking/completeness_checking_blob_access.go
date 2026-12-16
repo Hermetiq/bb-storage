@@ -174,6 +174,9 @@ func (ba *completenessCheckingBlobAccess) checkCompleteness(ctx context.Context,
 		}
 		if err := util.VisitProtoBytesFields(r, func(fieldNumber protowire.Number, offsetBytes, sizeBytes int64, fieldReader io.Reader) error {
 			if fieldNumber == blobstore.TreeRootFieldNumber || fieldNumber == blobstore.TreeChildrenFieldNumber {
+				if sizeBytes > int64(ba.maximumMessageSizeBytes) {
+					return status.Errorf(codes.NotFound, "Directory size %d exceeds maximum of %d", sizeBytes, ba.maximumMessageSizeBytes)
+				}
 				directoryData := make([]byte, sizeBytes)
 				if _, err := io.ReadFull(fieldReader, directoryData); err != nil {
 					return err
