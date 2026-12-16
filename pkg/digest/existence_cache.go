@@ -63,21 +63,23 @@ func (ec *ExistenceCache) Add(digests Set) {
 	now := ec.clock.Now()
 	ec.lock.Lock()
 	for _, d := range digests.Items() {
-		// Free up space to insert the digest.
-		if len(ec.insertionTimes) >= ec.cacheSize {
-			delete(ec.insertionTimes, ec.evictionSet.Peek())
-			ec.evictionSet.Remove()
-		}
-
-		// Insert new entry or update the existing one.
-		key := d.GetKey(ec.keyFormat)
-		if insertionTime, ok := ec.insertionTimes[key]; ok {
-			if insertionTime.Before(now) {
-				ec.insertionTimes[key] = now
+		if ec.cacheSize > 0 {
+			// Free up space to insert the digest.
+			if len(ec.insertionTimes) >= ec.cacheSize {
+				delete(ec.insertionTimes, ec.evictionSet.Peek())
+				ec.evictionSet.Remove()
 			}
-		} else {
-			ec.insertionTimes[key] = now
-			ec.evictionSet.Insert(key)
+
+			// Insert new entry or update the existing one.
+			key := d.GetKey(ec.keyFormat)
+			if insertionTime, ok := ec.insertionTimes[key]; ok {
+				if insertionTime.Before(now) {
+					ec.insertionTimes[key] = now
+				}
+			} else {
+				ec.insertionTimes[key] = now
+				ec.evictionSet.Insert(key)
+			}
 		}
 	}
 	ec.lock.Unlock()
