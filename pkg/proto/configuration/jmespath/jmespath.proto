@@ -28,6 +28,9 @@ message File {
   string key = 1;
 
   // The path to the file to read.
+  //
+  // Leading and trailing whitespace is removed from its contents, so that
+  // the file may end with a newline.
   string path = 2;
 }
 
