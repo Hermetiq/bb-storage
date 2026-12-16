@@ -44,8 +44,14 @@ func newFakeChunkStorage() *fakeChunkStorage {
 	return &fakeChunkStorage{chunks: map[digest.Digest]*chunk.Chunk{}}
 }
 
-func (*fakeChunkStorage) Get(ctx context.Context, d digest.Digest) (*chunk.Chunk, error) {
-	panic("not used")
+func (s *fakeChunkStorage) Get(ctx context.Context, d digest.Digest) (*chunk.Chunk, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	c, ok := s.chunks[d]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "Chunk is not present in Chunk Storage")
+	}
+	return c, nil
 }
 
 func (s *fakeChunkStorage) Put(ctx context.Context, d digest.Digest, c *chunk.Chunk) error {
@@ -117,8 +123,14 @@ type fakeChunkMappingStorage struct {
 	mappings     map[digest.Digest]chunk.Mapping
 }
 
-func (*fakeChunkMappingStorage) Get(ctx context.Context, d digest.Digest) (chunk.Mapping, error) {
-	panic("not used")
+func (s *fakeChunkMappingStorage) Get(ctx context.Context, d digest.Digest) (chunk.Mapping, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	m, ok := s.mappings[d]
+	if !ok {
+		return chunk.Mapping{}, status.Error(codes.NotFound, "Chunk mapping is not present in Chunk Mapping Storage")
+	}
+	return m, nil
 }
 
 func (s *fakeChunkMappingStorage) Put(ctx context.Context, d digest.Digest, m chunk.Mapping) error {
@@ -136,8 +148,16 @@ func (s *fakeChunkMappingStorage) Put(ctx context.Context, d digest.Digest, m ch
 	return nil
 }
 
-func (*fakeChunkMappingStorage) FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error) {
-	panic("not used")
+func (s *fakeChunkMappingStorage) FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	missing := digest.NewSetBuilder(digests.Length())
+	for _, d := range digests.Items() {
+		if _, ok := s.mappings[d]; !ok {
+			missing.Add(d)
+		}
+	}
+	return missing.Build(), nil
 }
 
 func (*fakeChunkMappingStorage) Prefetch(ctx context.Context, digests digest.Set) error { return nil }
