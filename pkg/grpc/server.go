@@ -106,6 +106,9 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 			if hasCredsOption {
 				return status.Error(codes.InvalidArgument, "Peer credentials authentication and TLS/ALTS cannot be enabled at the same time")
 			}
+			if len(configuration.ListenAddresses) > 0 {
+				return status.Error(codes.InvalidArgument, "Peer credentials authentication can only be used with UNIX socket listeners, not listen_addresses")
+			}
 			serverOptions = append(serverOptions, grpc.Creds(PeerTransportCredentials))
 		}
 
@@ -248,6 +251,10 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 			if err != nil {
 				return util.StatusWrapf(err, "Failed to use file descriptor %d as a listening socket", fd)
 			}
+			if needsPeerTransportCredentials && !isUnixListener(sock) {
+				sock.Close()
+				return util.StatusWrapf(status.Error(codes.InvalidArgument, "Peer credentials authentication can only be used with UNIX socket listeners"), "File descriptor %d is not a UNIX socket", fd)
+			}
 			group.Go(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
 				if err := s.Serve(sock); err != nil {
 					return util.StatusWrapf(err, "gRPC server failed for file descriptor %d", fd)
@@ -263,6 +270,10 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 				return util.StatusWrapf(err, "Failed to activate launchd socket %#v", listenLaunchdSocketName)
 			}
 			for _, sock := range socks {
+				if needsPeerTransportCredentials && !isUnixListener(sock) {
+					sock.Close()
+					return util.StatusWrapf(status.Error(codes.InvalidArgument, "Peer credentials authentication can only be used with UNIX socket listeners"), "Launchd socket %#v is not a UNIX socket", listenLaunchdSocketName)
+				}
 				group.Go(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
 					if err := s.Serve(sock); err != nil {
 						return util.StatusWrapf(err, "gRPC server failed for launchd socket %#v", listenLaunchdSocketName)
@@ -288,6 +299,10 @@ func newListenerFromFileDescriptor(fd uint32) (net.Listener, error) {
 		return nil, util.StatusWrap(err, "File descriptor is not a listening socket")
 	}
 	return sock, nil
+}
+
+func isUnixListener(listener net.Listener) bool {
+	return listener.Addr().Network() == "unix"
 }
 
 func newRoutingStreamHandlerFromConfiguration(serverRelayConfigurations []serverRelayConfigWithGrpcClient) (grpc.StreamHandler, error) {
