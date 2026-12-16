@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -451,6 +452,308 @@ func TestOIDCAuthenticator(t *testing.T) {
 			require.Equal(t, http.Header{
 				"Set-Cookie": []string{"CookieName=qeOfxfw5kc1m0buV; Path=/; HttpOnly; Secure; SameSite=Lax"},
 			}, w.HeaderMap)
+		})
+
+		t.Run("RegularRequestExpiredAccessTokenWithRefreshTokenTransientFailure", func(t *testing.T) {
+			// If refreshing an expired access token fails for a
+			// transient reason (e.g. the token endpoint being
+			// unavailable), the existing Authenticated cookie
+			// must be preserved, so the next request can retry
+			// the refresh. The request must not be redirected to
+			// the authorization endpoint, as that would overwrite
+			// the cookie with an Authenticating cookie, dropping
+			// the still-valid refresh token and the user's
+			// authentication metadata.
+			cookieAEAD.EXPECT().Open(
+				gomock.Any(),
+				[]byte{0x29, 0xc3, 0x4d, 0xf7},
+				[]byte{0x8a, 0x16, 0x13, 0x13, 0x7c, 0xc5, 0x7b, 0x5a},
+				nil,
+			).DoAndReturn(func(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+				return append(dst, protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticated_{
+						Authenticated: &oidc.CookieValue_Authenticated{
+							AuthenticationMetadata: &auth.AuthenticationMetadata{},
+							Expiration:             &timestamppb.Timestamp{Seconds: 1693147158},
+							RefreshToken:           "RefreshToken1",
+							DefaultExpiration:      &durationpb.Duration{Seconds: 60},
+						},
+					},
+				})...), nil
+			})
+			clock.EXPECT().Now().Return(time.Unix(1693147212, 0))
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/token", r.URL.String())
+				r.ParseForm()
+				require.Equal(t, url.Values{
+					"client_id":     []string{"MyClientID"},
+					"client_secret": []string{"MyClientSecret"},
+					"grant_type":    []string{"refresh_token"},
+					"refresh_token": []string{"RefreshToken1"},
+				}, r.Form)
+				return nil, status.Error(codes.Unavailable, "Connection reset by peer")
+			})
+
+			w := httptest.NewRecorder()
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://myserver.com/hello.png", nil)
+			r.AddCookie(&http.Cookie{
+				Name:  "CookieName",
+				Value: "KcNN94oWExN8xXta",
+			})
+			require.NoError(t, err)
+			metadata, err := authenticator.Authenticate(w, r)
+			require.Nil(t, metadata)
+			testutil.RequireEqualStatus(t, status.Error(codes.Unavailable, "Failed to refresh access token: Connection reset by peer"), err)
+
+			// The Authenticated cookie must be left untouched:
+			// no Authenticating cookie is set and no redirect is
+			// issued, so the next request can retry the refresh.
+			require.Equal(t, http.Header{}, w.HeaderMap)
+			require.Equal(t, http.StatusOK, w.Code)
+		})
+
+		t.Run("RegularRequestExpiredAccessTokenWithRefreshTokenServerUnavailable", func(t *testing.T) {
+			// The same holds if the token endpoint can be reached,
+			// but reports that it is unavailable.
+			cookieAEAD.EXPECT().Open(
+				gomock.Any(),
+				[]byte{0x29, 0xc3, 0x4d, 0xf7},
+				[]byte{0x8a, 0x16, 0x13, 0x13, 0x7c, 0xc5, 0x7b, 0x5a},
+				nil,
+			).DoAndReturn(func(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+				return append(dst, protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticated_{
+						Authenticated: &oidc.CookieValue_Authenticated{
+							AuthenticationMetadata: &auth.AuthenticationMetadata{},
+							Expiration:             &timestamppb.Timestamp{Seconds: 1693147158},
+							RefreshToken:           "RefreshToken1",
+							DefaultExpiration:      &durationpb.Duration{Seconds: 60},
+						},
+					},
+				})...), nil
+			})
+			clock.EXPECT().Now().Return(time.Unix(1693147212, 0))
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/token", r.URL.String())
+				r.ParseForm()
+				require.Equal(t, url.Values{
+					"client_id":     []string{"MyClientID"},
+					"client_secret": []string{"MyClientSecret"},
+					"grant_type":    []string{"refresh_token"},
+					"refresh_token": []string{"RefreshToken1"},
+				}, r.Form)
+				return &http.Response{
+					Status:     "503 Service Unavailable",
+					StatusCode: 503,
+					Body:       io.NopCloser(bytes.NewBufferString("")),
+				}, nil
+			})
+
+			w := httptest.NewRecorder()
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://myserver.com/hello.png", nil)
+			r.AddCookie(&http.Cookie{
+				Name:  "CookieName",
+				Value: "KcNN94oWExN8xXta",
+			})
+			require.NoError(t, err)
+			metadata, err := authenticator.Authenticate(w, r)
+			require.Nil(t, metadata)
+			testutil.RequirePrefixedStatus(t, status.Error(codes.Unknown, "Failed to refresh access token: oauth2: cannot fetch token: 503 Service Unavailable"), err)
+
+			// The Authenticated cookie must be left untouched:
+			// no Authenticating cookie is set and no redirect is
+			// issued, so the next request can retry the refresh.
+			require.Equal(t, http.Header{}, w.HeaderMap)
+			require.Equal(t, http.StatusOK, w.Code)
+		})
+
+		for name, response := range map[string]struct {
+			statusCode int
+			body       string
+		}{
+			// The response that RFC 6749 prescribes.
+			"InvalidGrant": {400, `{"error": "invalid_grant"}`},
+			// GitHub's response.
+			"BadRefreshToken": {200, `{"error": "bad_refresh_token"}`},
+			// A response without an error code.
+			"Forbidden": {403, "Forbidden"},
+		} {
+			t.Run("RegularRequestExpiredAccessTokenWithRejectedRefreshToken/"+name, func(t *testing.T) {
+				// If the authorization server rejects the refresh
+				// token, retrying can never succeed. The user must
+				// be asked to log in again.
+				cookieAEAD.EXPECT().Open(
+					gomock.Any(),
+					[]byte{0x29, 0xc3, 0x4d, 0xf7},
+					[]byte{0x8a, 0x16, 0x13, 0x13, 0x7c, 0xc5, 0x7b, 0x5a},
+					nil,
+				).DoAndReturn(func(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+					return append(dst, protoMustMarshal(&oidc.CookieValue{
+						SessionState: &oidc.CookieValue_Authenticated_{
+							Authenticated: &oidc.CookieValue_Authenticated{
+								AuthenticationMetadata: &auth.AuthenticationMetadata{},
+								Expiration:             &timestamppb.Timestamp{Seconds: 1693147158},
+								RefreshToken:           "RefreshToken1",
+								DefaultExpiration:      &durationpb.Duration{Seconds: 60},
+							},
+						},
+					})...), nil
+				})
+				clock.EXPECT().Now().Return(time.Unix(1693147212, 0))
+				roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+					require.Equal(t, "https://login.com/token", r.URL.String())
+					r.ParseForm()
+					require.Equal(t, url.Values{
+						"client_id":     []string{"MyClientID"},
+						"client_secret": []string{"MyClientSecret"},
+						"grant_type":    []string{"refresh_token"},
+						"refresh_token": []string{"RefreshToken1"},
+					}, r.Form)
+					return &http.Response{
+						Status:     fmt.Sprintf("%d %s", response.statusCode, http.StatusText(response.statusCode)),
+						StatusCode: response.statusCode,
+						Header: http.Header{
+							"Content-Type": []string{"application/json"},
+						},
+						Body: io.NopCloser(bytes.NewBufferString(response.body)),
+					}, nil
+				})
+				stateVerifier := []byte{0x25, 0xd8, 0xc0, 0xb6, 0x57, 0xf1, 0xf1, 0x3e, 0xaf, 0x78, 0x01, 0x40, 0x3c, 0xa9, 0x4b, 0xdf}
+				expectRead(randomNumberGenerator, stateVerifier)
+				codeVerifier := []byte{0x7e, 0x74, 0x20, 0x0c, 0x5f, 0x49, 0x3c, 0xa9, 0xa6, 0xc4, 0x4c, 0xb3, 0xb8, 0x8e, 0xb3, 0x64, 0xf4, 0xeb, 0xf6, 0x2e, 0x38, 0xee, 0x48, 0x26, 0x5f, 0xf1, 0xba, 0x9a, 0xfd, 0xaf, 0x4a, 0x90}
+				expectRead(randomNumberGenerator, codeVerifier)
+				nonce := []byte{0xa1, 0x6d, 0x1f, 0xf2}
+				expectRead(randomNumberGenerator, nonce)
+				cookieAEAD.EXPECT().Seal(
+					gomock.Any(),
+					nonce,
+					protoMustMarshal(&oidc.CookieValue{
+						SessionState: &oidc.CookieValue_Authenticating_{
+							Authenticating: &oidc.CookieValue_Authenticating{
+								StateVerifier:      stateVerifier,
+								OriginalRequestUri: "/hello.png",
+								CodeVerifier:       codeVerifier,
+							},
+						},
+					}),
+					nil,
+				).DoAndReturn(func(dst, nonce, plaintext, additionalData []byte) []byte {
+					return append(dst, 0x45, 0xc5, 0x0e, 0xbb, 0xe6, 0x0e, 0x2c, 0x2f)
+				})
+
+				w := httptest.NewRecorder()
+				r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://myserver.com/hello.png", nil)
+				r.AddCookie(&http.Cookie{
+					Name:  "CookieName",
+					Value: "KcNN94oWExN8xXta",
+				})
+				require.NoError(t, err)
+				metadata, err := authenticator.Authenticate(w, r)
+				require.NoError(t, err)
+				require.Nil(t, metadata)
+
+				require.Equal(t, http.StatusSeeOther, w.Code)
+				require.Equal(t, http.Header{
+					"Content-Type": []string{"text/html; charset=utf-8"},
+					"Location":     []string{"https://login.com/authorize?client_id=MyClientID&code_challenge=ya15shOa2KSrjk6mdtC4_bsdTT9FqvT1Om78-bkACOk&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmyserver.com%2Fcallback&response_type=code&scope=openid+email&state=JdjAtlfx8T6veAFAPKlL3w"},
+					"Set-Cookie":   []string{"CookieName=oW0f8kXFDrvmDiwv; Path=/; HttpOnly; Secure; SameSite=Lax"},
+				}, w.HeaderMap)
+			})
+		}
+
+		t.Run("RegularRequestExpiredAccessTokenWithRefreshTokenSucceededClaimsFailed", func(t *testing.T) {
+			// If the access token was refreshed successfully,
+			// but fetching claims failed (e.g. the user info
+			// endpoint returning a non-200 status), the session
+			// must not be destroyed. The cookie must contain the
+			// new refresh token, as the identity provider may
+			// have invalidated the old one. The session must
+			// remain expired, so that the next request obtains
+			// claims again, instead of it being permitted based
+			// on the old ones.
+			cookieAEAD.EXPECT().Open(
+				gomock.Any(),
+				[]byte{0x29, 0xc3, 0x4d, 0xf7},
+				[]byte{0x8a, 0x16, 0x13, 0x13, 0x7c, 0xc5, 0x7b, 0x5a},
+				nil,
+			).DoAndReturn(func(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+				return append(dst, protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticated_{
+						Authenticated: &oidc.CookieValue_Authenticated{
+							AuthenticationMetadata: &auth.AuthenticationMetadata{},
+							Expiration:             &timestamppb.Timestamp{Seconds: 1693147158},
+							RefreshToken:           "RefreshToken1",
+							DefaultExpiration:      &durationpb.Duration{Seconds: 60},
+						},
+					},
+				})...), nil
+			})
+			clock.EXPECT().Now().Return(time.Unix(1693147212, 0))
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/token", r.URL.String())
+				r.ParseForm()
+				require.Equal(t, url.Values{
+					"client_id":     []string{"MyClientID"},
+					"client_secret": []string{"MyClientSecret"},
+					"grant_type":    []string{"refresh_token"},
+					"refresh_token": []string{"RefreshToken1"},
+				}, r.Form)
+				return &http.Response{
+					Status:     "200 OK",
+					StatusCode: 200,
+					Body: io.NopCloser(bytes.NewBufferString(`{
+						"access_token": "AccessToken2",
+						"expires_in": 3600,
+						"refresh_token": "RefreshToken2",
+						"token_type": "Bearer"
+					}`)),
+				}, nil
+			})
+			clock.EXPECT().Now().Return(time.Unix(1693147213, 0)).Times(2)
+			roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://login.com/userinfo", r.URL.String())
+				require.Equal(t, "Bearer AccessToken2", r.Header.Get("Authorization"))
+				return &http.Response{
+					Status:     "503 Service Unavailable",
+					StatusCode: 503,
+					Body:       io.NopCloser(bytes.NewBufferString("")),
+				}, nil
+			})
+			nonce := []byte{0xcf, 0xcc, 0x43, 0xbd}
+			expectRead(randomNumberGenerator, nonce)
+			cookieAEAD.EXPECT().Seal(
+				gomock.Any(),
+				nonce,
+				protoMustMarshal(&oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticated_{
+						Authenticated: &oidc.CookieValue_Authenticated{
+							AuthenticationMetadata: &auth.AuthenticationMetadata{},
+							Expiration:             &timestamppb.Timestamp{Seconds: 1693147158},
+							RefreshToken:           "RefreshToken2",
+							DefaultExpiration:      &durationpb.Duration{Seconds: 60},
+						},
+					},
+				}),
+				nil,
+			).DoAndReturn(func(dst, nonce, plaintext, additionalData []byte) []byte {
+				return append(dst, 0xf4, 0xf3, 0xe9, 0xd7, 0x19, 0x29, 0x23, 0x83)
+			})
+
+			w := httptest.NewRecorder()
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://myserver.com/hello.png", nil)
+			r.AddCookie(&http.Cookie{
+				Name:  "CookieName",
+				Value: "KcNN94oWExN8xXta",
+			})
+			require.NoError(t, err)
+			metadata, err := authenticator.Authenticate(w, r)
+			require.Nil(t, metadata)
+			testutil.RequireEqualStatus(t, status.Error(codes.Unavailable, `Failed to obtain claims: Requesting claims failed with HTTP status "503 Service Unavailable"`), err)
+
+			require.Equal(t, http.Header{
+				"Set-Cookie": []string{"CookieName=z8xDvfTz6dcZKSOD; Path=/; HttpOnly; Secure; SameSite=Lax"},
+			}, w.HeaderMap)
+			require.Equal(t, http.StatusOK, w.Code)
 		})
 
 		t.Run("CallbackRequestWithoutCookie", func(t *testing.T) {

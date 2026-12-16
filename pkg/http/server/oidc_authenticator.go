@@ -166,6 +166,22 @@ func (a *oidcAuthenticator) getClaimsAndSetCookie(ctx context.Context, token *oa
 	return authenticationMetadata, nil
 }
 
+// isTransientTokenError returns whether a failure to obtain a token is
+// caused by the token endpoint being unreachable or unavailable, meaning
+// that the same request may succeed later. Any other response is the
+// authorization server's decision. Servers don't agree on how to report
+// that a refresh token is no longer valid. GitHub, for example, returns
+// HTTP status 200 with error code "bad_refresh_token".
+func isTransientTokenError(err error) bool {
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		statusCode := retrieveErr.Response.StatusCode
+		return statusCode >= 500 || statusCode == http.StatusTooManyRequests
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 // sanitizeOriginalRequestURI restricts post-login redirects to local paths.
 func sanitizeOriginalRequestURI(originalRequestURI string) string {
 	// http.Redirect cleans dot segments before sending Location. Exclude
@@ -239,16 +255,53 @@ func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request)
 			// use the refresh token to obtain a new access
 			// token. Upon success, permit the request,
 			// while updating the cookie.
-			if refreshedToken, err := a.oauth2Config.TokenSource(
+			refreshedToken, err := a.oauth2Config.TokenSource(
 				ctx,
 				&oauth2.Token{
 					RefreshToken: authenticated.RefreshToken,
 					Expiry:       time.Unix(0, 0),
 				},
-			).Token(); err == nil {
-				if authenticationMetadata, err := a.getClaimsAndSetCookie(ctx, refreshedToken, authenticated.DefaultExpiration.AsDuration(), w); err == nil {
+			).Token()
+			if err == nil {
+				authenticationMetadata, err := a.getClaimsAndSetCookie(ctx, refreshedToken, authenticated.DefaultExpiration.AsDuration(), w)
+				if err == nil {
 					return authenticationMetadata, nil
 				}
+
+				// The authorization server may have
+				// invalidated the previous refresh token,
+				// so store the new one. Leave the session
+				// expired, so that the next request obtains
+				// claims again, as opposed to it being
+				// permitted based on the old ones.
+				if err := a.setCookieValue(w, &oidc.CookieValue{
+					SessionState: &oidc.CookieValue_Authenticated_{
+						Authenticated: &oidc.CookieValue_Authenticated{
+							AuthenticationMetadata: authenticated.AuthenticationMetadata,
+							Expiration:             authenticated.Expiration,
+							RefreshToken:           refreshedToken.RefreshToken,
+							DefaultExpiration:      authenticated.DefaultExpiration,
+						},
+					},
+				}); err != nil {
+					return nil, util.StatusWrap(err, "Failed to set OIDC session state cookie")
+				}
+				return nil, err
+			}
+
+			// Keep the session if the authorization server
+			// is unavailable, so that a later request can
+			// try again. If it rejected the refresh token,
+			// the user needs to log in again.
+			if isTransientTokenError(err) {
+				// Strip the token endpoint URL from the
+				// error message, as it's not for the user
+				// to see.
+				var urlErr *url.Error
+				if errors.As(err, &urlErr) {
+					err = urlErr.Unwrap()
+				}
+				return nil, util.StatusWrap(err, "Failed to refresh access token")
 			}
 		}
 	}
