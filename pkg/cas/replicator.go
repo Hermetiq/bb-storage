@@ -77,18 +77,22 @@ func (r *replicator) Replicate(ctx context.Context, digests digest.Set) error {
 		return nil
 	}
 
-	// As source and sink may differ in CDC parameters we fetch chunks
-	// from source and put them as blobs towards the sink while
-	// concatenating them with a final put call. This will cause
-	// the backend to perform the cdc translation on the fly if
-	// required.
+	// A blob's chunk mapping depends on the CDC parameters, so the
+	// source's mapping is only valid for the sink if both use the same
+	// ones. If they differ, the sink may split up the source's chunks
+	// even further, so that the mapping's entries can't be found in
+	// its Chunk Storage.
+	paramsEqual := sourceParams.MinChunkSizeBytes == sinkParams.MinChunkSizeBytes &&
+		sourceParams.HorizonSizeBytes == sinkParams.HorizonSizeBytes
+
 	for _, blobDigest := range missing.Items() {
-		if IsSingleChunk(sinkParams, blobDigest) || IsSingleChunk(sourceParams, blobDigest) {
-			// At least one side stores this blob as a single chunk. The
+		if IsSingleChunk(sinkParams, blobDigest) || IsSingleChunk(sourceParams, blobDigest) || !paramsEqual {
+			// Either the sink can't use the source's chunk mapping, or
+			// at least one side stores this blob as a single chunk: the
 			// sink must not obtain a chunk mapping for it, and the
-			// source has none to offer, so reassemble the blob and hand
-			// it to the sink as a stream. The sink chunks it using its
-			// own CDC parameters.
+			// source may have none to offer. Reassemble the blob and
+			// hand it to the sink as a stream. The sink chunks it using
+			// its own CDC parameters.
 			blobReader, err := GetReader(ctx, r.sourceChunkBytesReader, r.sourceChunkMappingFetcher, sourceParams, blobDigest, 0)
 			if err != nil {
 				return util.StatusWrapf(err, "Failed to fetch blob %s from source", blobDigest.String())
