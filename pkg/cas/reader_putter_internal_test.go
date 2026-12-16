@@ -233,7 +233,9 @@ func TestReaderPutterByteBound(t *testing.T) {
 
 func TestReaderPutterBatchesLookups(t *testing.T) {
 	// With room in the pool, an upload looks up up to
-	// MaximumChunksInFlightPerUpload chunks per call.
+	// MaximumChunksInFlightPerUpload chunks per call. Only the first
+	// call is sure to have that many. Later ones depend on how quickly
+	// earlier chunks are written.
 	rp, chunkStorage, _ := newTestReaderPutter(1 << 30)
 	data, d := newTestBlob(t, 1<<20, 1)
 	require.NoError(t, rp.PutReader(context.Background(), d, bytes.NewReader(data), testCDCParams))
@@ -246,7 +248,6 @@ func TestReaderPutterBatchesLookups(t *testing.T) {
 		}
 	}
 	require.Equal(t, MaximumChunksInFlightPerUpload, largest)
-	require.Less(t, len(chunkStorage.findMissingSizes), 1<<20/testMinChunkSizeBytes/2)
 	requirePoolFull(t, rp, 1<<30)
 }
 
