@@ -26,6 +26,12 @@ type remoteAuthorizer struct {
 	maximumCacheSize int
 
 	lock sync.Mutex
+	// generation is incremented every time a cache entry is stored. It
+	// lets deduplicated "follower" requests distinguish a cache entry
+	// that the "leader" stored while they were waiting from a stale,
+	// already-expired entry that the leader left behind when its remote
+	// call failed and consequently stored nothing.
+	generation uint64
 	// The channel is closed when the response is ready. If the response is
 	// missing from cachedResponses, the request failed and should be retried.
 	pendingRequests map[RemoteAuthorizerCacheKey]<-chan struct{}
@@ -38,6 +44,11 @@ type remoteAuthorizer struct {
 type RemoteAuthorizerCacheKey [sha256.Size]byte
 
 type remoteAuthorizerResponse struct {
+	// generation is the value of remoteAuthorizer.generation at the time
+	// this entry was stored in cachedResponses. Followers compare it
+	// against the generation they observed before waiting on a leader, so
+	// they can tell whether the leader replaced the entry while they slept.
+	generation     uint64
 	expirationTime time.Time
 	err            error
 }
@@ -123,23 +134,36 @@ func (a *remoteAuthorizer) authorizeSingle(ctx context.Context, instanceName dig
 			a.lock.Unlock()
 			return response.err
 		}
-		// A remote request is pending, wait for it to finish.
+		// A remote request is pending, wait for it to finish. Record the
+		// generation of the cache entry (if any) that is currently
+		// present, so that we can detect whether the leader replaced it
+		// with a fresh response while we were waiting.
+		var previousGeneration uint64
+		if previousResponse, ok := a.cachedResponses[requestKey]; ok {
+			previousGeneration = previousResponse.generation
+		}
 		a.lock.Unlock()
 		select {
 		case <-ctx.Done():
 			return util.StatusFromContext(ctx)
 		case <-responseReadyChan:
 		}
-		// Check whether the remote authentication call succeeded.
+		// Check whether the remote authentication call succeeded. A
+		// changed generation means the leader stored a fresh response
+		// while we were waiting, which is safe to reuse as it is as
+		// fresh as it can be (its expiration time is intentionally not
+		// checked, as the leader may have cached a non-cacheable
+		// response with a zero expiration time). An unchanged generation
+		// means the leader's call failed and left the previously
+		// present, already expired entry untouched; fall through and
+		// retry, just like when no entry is present at all.
 		a.lock.Lock()
 		response, ok := a.cachedResponses[requestKey]
 		a.lock.Unlock()
-		if ok {
-			// Note that the expiration time is not checked, as the
-			// response is as fresh as it can be.
+		if ok && response.generation != previousGeneration {
 			return response.err
 		}
-		// The remote authentication call failed. Retry.
+		// The remote authentication call failed or the entry is stale. Retry.
 	}
 }
 
@@ -164,6 +188,8 @@ func (a *remoteAuthorizer) insertCacheEntry(requestKey RemoteAuthorizerCacheKey,
 		}
 		a.evictionSet.Insert(requestKey)
 	}
+	a.generation++
+	response.generation = a.generation
 	a.cachedResponses[requestKey] = response
 }
 

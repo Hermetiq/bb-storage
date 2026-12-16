@@ -53,4 +53,71 @@ func TestPeerCredentialsAuthenticator(t *testing.T) {
 			},
 		}, actualMetadata.GetRaw())
 	})
+
+	t.Run("NumericExpressions", func(t *testing.T) {
+		// Peer credentials are exposed as JMESPath numbers. Numeric
+		// equality, ordering, contains(...) and numeric built-in
+		// functions must evaluate against UID and groups. These
+		// expressions silently mis-evaluate or error when the values
+		// are passed as uint32 instead of float64. Results are wrapped
+		// in the "public" field, which is a google.protobuf.Value that
+		// accepts arbitrary JSON.
+		for _, c := range []struct {
+			name       string
+			uid        uint32
+			groups     []uint32
+			expression string
+			expected   any
+		}{
+			{
+				name:       "UIDEquality",
+				uid:        1000,
+				groups:     []uint32{100, 12, 42},
+				expression: "{\"public\": uid == `1000`}",
+				expected:   map[string]any{"public": true},
+			},
+			{
+				name:       "ZeroUIDEquality",
+				uid:        0,
+				groups:     []uint32{},
+				expression: "{\"public\": uid == `0`}",
+				expected:   map[string]any{"public": true},
+			},
+			{
+				name:       "ContainsGroup",
+				uid:        1000,
+				groups:     []uint32{100, 12, 42},
+				expression: "{\"public\": contains(groups, `100`)}",
+				expected:   map[string]any{"public": true},
+			},
+			{
+				name:       "MaxFunction",
+				uid:        1000,
+				groups:     []uint32{100, 12, 42},
+				expression: "{\"public\": max(groups)}",
+				expected:   map[string]any{"public": 100.0},
+			},
+			{
+				name:       "ExclusionDeniesExcludedUID",
+				uid:        1337,
+				groups:     []uint32{100},
+				expression: "{\"public\": uid != `1337`}",
+				expected:   map[string]any{"public": false},
+			},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				authenticator := grpc.NewPeerCredentialsAuthenticator(jmespath.MustCompile(c.expression))
+				actualMetadata, err := authenticator.Authenticate(
+					peer.NewContext(ctx, &peer.Peer{
+						AuthInfo: grpc.PeerAuthInfo{
+							UID:    c.uid,
+							Groups: c.groups,
+						},
+					}),
+				)
+				require.NoError(t, err)
+				require.Equal(t, c.expected, actualMetadata.GetRaw())
+			})
+		}
+	})
 }

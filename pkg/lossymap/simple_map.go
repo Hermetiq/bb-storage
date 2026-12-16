@@ -44,6 +44,9 @@ func NewSimpleMap[K comparable, V any](evictionSet eviction.Set[K], maxItems int
 // NewSimpleMapFromConfiguration wraps NewSimpleMap with the parameters
 // specified in a configuration message.
 func NewSimpleMapFromConfiguration[K comparable, V any](configuration *digest_pb.ExistenceCacheConfiguration, name string) (Map[K, V, time.Time], error) {
+	if configuration.CacheSize <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "cache_size must be greater than zero")
+	}
 	cacheDuration := configuration.CacheDuration
 	if err := cacheDuration.CheckValid(); err != nil {
 		return nil, util.StatusWrap(err, "Invalid cache duration")
@@ -78,12 +81,13 @@ func (c *simpleMap[K, V]) Put(key K, value V, now time.Time) error {
 		return nil
 	}
 
-	if len(c.items) >= c.maxItems {
-		delete(c.items, c.evictionSet.Peek())
-		c.evictionSet.Remove()
+	if c.maxItems > 0 {
+		if len(c.items) >= c.maxItems {
+			delete(c.items, c.evictionSet.Peek())
+			c.evictionSet.Remove()
+		}
+		c.items[key] = cachedItem[V]{value: value, expiration: expiration}
+		c.evictionSet.Insert(key)
 	}
-
-	c.items[key] = cachedItem[V]{value: value, expiration: expiration}
-	c.evictionSet.Insert(key)
 	return nil
 }

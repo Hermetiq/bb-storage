@@ -42,6 +42,7 @@ go_test(
     name = "cas_test",
     srcs = [
         "empty_blob_test.go",
+        "nested_blob_replicator_discard_test.go",
         "nested_blob_replicator_test.go",
         "reader_putter_internal_test.go",
         "reader_putter_test.go",
