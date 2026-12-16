@@ -390,3 +390,109 @@ func TestChunkMappingValidatingBlobAccessPutValidatedPassthrough(t *testing.T) {
 	err = validatingCMS.Put(ctx, blobDigest, validatedChunkMapping)
 	require.NoError(t, err)
 }
+
+// TestChunkMappingValidatingBlobAccessPutBackendFailure verifies that
+// transient infrastructure errors (e.g. codes.Unavailable) raised by
+// the CMS or chunk storage backends during Put()'s presence-verification
+// phase propagate with their original gRPC code, instead of being
+// masked as codes.NotFound. The REv2 spec reserves NOT_FOUND for the
+// client-fixable condition that a chunk is genuinely absent; backend
+// outages must surface so clients can retry.
+func TestChunkMappingValidatingBlobAccessPutBackendFailure(t *testing.T) {
+	ctrl, ctx := gomock.WithContext(context.Background(), t)
+
+	chunkStorage := mock.NewMockBlobAccess[*chunk.Chunk](ctrl)
+	chunkMappingStorage := mock.NewMockBlobAccess[chunk.Mapping](ctrl)
+	cdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
+	chunkBytesReader := mock.NewMockReader[[]byte](ctrl)
+	validatingCMS := chunkmappingvalidating.NewChunkMappingValidatingBlobAccess(chunkMappingStorage, chunkStorage, cdcParametersFetcher, chunkBytesReader, mock.NewMockReaderPutter(ctrl))
+
+	digestFunction := digest.MustNewFunction("instance", remoteexecution.DigestFunction_SHA256)
+
+	// With testCDCParams a chunk is "big" (needs a CMS inner-mapping
+	// lookup) when its size exceeds 2*MinChunkSizeBytes-1 = 2047 bytes.
+	// A chunk mapping must contain at least two chunks, so use two big
+	// chunks to exercise the big-chunk path.
+	bigChunk1Data := bytes.Repeat([]byte("a"), 2048)
+	bigChunk2Data := bytes.Repeat([]byte("b"), 2048)
+	bigChunk1Digest := mustComputeDigest(t, digestFunction, bigChunk1Data)
+	bigChunk2Digest := mustComputeDigest(t, digestFunction, bigChunk2Data)
+	bigBlobData := append(bigChunk1Data, bigChunk2Data...)
+	bigBlobDigest := mustComputeDigest(t, digestFunction, bigBlobData)
+	bigDigests := digest.NewSetBuilder(2).Add(bigChunk1Digest).Add(bigChunk2Digest).Build()
+
+	// A "small" chunk (size <= 2047) is placed directly in the
+	// flattened set with no CMS inner-mapping lookup.
+	smallChunk1Data := []byte("Hello, ")
+	smallChunk2Data := []byte("World!")
+	smallChunk1Digest := mustComputeDigest(t, digestFunction, smallChunk1Data)
+	smallChunk2Digest := mustComputeDigest(t, digestFunction, smallChunk2Data)
+	smallBlobDigest := mustComputeDigest(t, digestFunction, []byte("Hello, World!"))
+	smallDigests := digest.NewSetBuilder(2).Add(smallChunk1Digest).Add(smallChunk2Digest).Build()
+
+	t.Run("CMSFindMissingBigChunksFails", func(t *testing.T) {
+		// CMS FindMissing (checking for chunk mappings of big chunks)
+		// returns Unavailable. The wrapped error must propagate
+		// instead of being rewritten to NotFound.
+		cdcParametersFetcher.EXPECT().FetchCDCParameters(gomock.Any(), digestFunction.GetInstanceName()).Return(testCDCParams, nil)
+		chunkMappingStorage.EXPECT().FindMissing(gomock.Any(), bigDigests).Return(digest.EmptySet, status.Error(codes.Unavailable, "CMS is down"))
+
+		chunkMapping, err := chunk.NewMappingFromDigests([]digest.Digest{bigChunk1Digest, bigChunk2Digest}, uint64(bigBlobDigest.GetSizeBytes()), false)
+		require.NoError(t, err)
+		err = validatingCMS.Put(ctx, bigBlobDigest, chunkMapping)
+		require.Error(t, err)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Contains(t, err.Error(), "Error checking for chunk mappings of big chunks")
+	})
+
+	t.Run("CMSGetInnerMappingFails", func(t *testing.T) {
+		// The big chunks' mappings are reported present by FindMissing,
+		// but the subsequent CMS Get to fetch the first inner mapping
+		// returns Unavailable. The wrapped error must propagate
+		// instead of being rewritten to NotFound.
+		cdcParametersFetcher.EXPECT().FetchCDCParameters(gomock.Any(), digestFunction.GetInstanceName()).Return(testCDCParams, nil)
+		chunkMappingStorage.EXPECT().FindMissing(gomock.Any(), bigDigests).Return(digest.EmptySet, nil)
+		chunkMappingStorage.EXPECT().Get(gomock.Any(), bigChunk1Digest).Return(chunk.Mapping{}, status.Error(codes.Unavailable, "CMS Get is down"))
+
+		chunkMapping, err := chunk.NewMappingFromDigests([]digest.Digest{bigChunk1Digest, bigChunk2Digest}, uint64(bigBlobDigest.GetSizeBytes()), false)
+		require.NoError(t, err)
+		err = validatingCMS.Put(ctx, bigBlobDigest, chunkMapping)
+		require.Error(t, err)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Contains(t, err.Error(), "Error fetching inner chunk mapping")
+	})
+
+	t.Run("ChunkStorageFindMissingFails", func(t *testing.T) {
+		// With only small chunks the CMS is queried with an empty
+		// big-digest set, then chunkStorage.FindMissing (checking
+		// the flattened chunks) returns Unavailable. The wrapped
+		// error must propagate instead of being rewritten to NotFound.
+		cdcParametersFetcher.EXPECT().FetchCDCParameters(gomock.Any(), digestFunction.GetInstanceName()).Return(testCDCParams, nil)
+		chunkMappingStorage.EXPECT().FindMissing(gomock.Any(), digest.EmptySet).Return(digest.EmptySet, nil)
+		chunkStorage.EXPECT().FindMissing(gomock.Any(), smallDigests).Return(digest.EmptySet, status.Error(codes.Unavailable, "Chunk storage is down"))
+
+		chunkMapping, err := chunk.NewMappingFromDigests([]digest.Digest{smallChunk1Digest, smallChunk2Digest}, uint64(smallBlobDigest.GetSizeBytes()), false)
+		require.NoError(t, err)
+		err = validatingCMS.Put(ctx, smallBlobDigest, chunkMapping)
+		require.Error(t, err)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Contains(t, err.Error(), "Error checking for existence of flattened chunks.")
+	})
+
+	t.Run("BigChunkMappingGenuinelyMissing", func(t *testing.T) {
+		// Regression guard: when a big chunk's inner mapping is
+		// genuinely absent, Put() must still surface NotFound so the
+		// client re-uploads the mapping. This is the missing-mapping
+		// NotFound site, distinct from the missing-flattened-chunk
+		// site exercised by TestChunkMappingValidatingBlobAccessPutMissingChunk.
+		cdcParametersFetcher.EXPECT().FetchCDCParameters(gomock.Any(), digestFunction.GetInstanceName()).Return(testCDCParams, nil)
+		chunkMappingStorage.EXPECT().FindMissing(gomock.Any(), bigDigests).Return(bigDigests, nil)
+
+		chunkMapping, err := chunk.NewMappingFromDigests([]digest.Digest{bigChunk1Digest, bigChunk2Digest}, uint64(bigBlobDigest.GetSizeBytes()), false)
+		require.NoError(t, err)
+		err = validatingCMS.Put(ctx, bigBlobDigest, chunkMapping)
+		require.Error(t, err)
+		require.Equal(t, codes.NotFound, status.Code(err))
+		require.Contains(t, err.Error(), "Chunk mappings not found for big chunks")
+	})
+}

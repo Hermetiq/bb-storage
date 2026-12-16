@@ -114,8 +114,15 @@ func (bac *csBlobAccessCreator) NewCustomBlobAccess(terminationGroup program.Gro
 		if backend.ReferenceExpanding.ContentAddressableStorage != nil {
 			contentAddressableStorageInfo, err = NewCASFromConfiguration(terminationGroup, backend.ReferenceExpanding.ContentAddressableStorage, bac.grpcClientFactory, bac.maximumMessageSizeBytes)
 		} else {
-			// TODO: is an equivalent of this needed?
-			// chunkStorage = blobstore.NewErrorBlobAccess[*chunk.Chunk](status.Error(codes.Unimplemented, "No Content Addressable Storage configured"))
+			// The nested Content Addressable Storage is
+			// optional: a reference_expanding backend may be
+			// used purely for HTTP/S3/GCS references. Leave
+			// readInfo at its zero value in that case. Reads of
+			// references that use the ContentAddressableStorage
+			// medium are rejected lazily by
+			// ReferenceExpandingBlobAccess.Get() with
+			// codes.Unimplemented, instead of panicking on the
+			// nil interface fields.
 		}
 
 		awsConfig, err := aws.NewConfigFromConfiguration(backend.ReferenceExpanding.AwsSession, "S3ReferenceExpandingBlobAccess")

@@ -455,4 +455,120 @@ func TestRemoteRequestHeadersAuthenticatorSuccess(t *testing.T) {
 			}, authMetadata.GetRaw())
 		}
 	})
+
+	// StaleExpiredEntriesAreNotReusedByFollowers reproduces the fail-open bug
+	// where a deduplicated "follower" request, after the "leader"'s remote RPC
+	// failed, woke up and returned the previously cached, already-expired
+	// authentication verdict (e.g. an expired ALLOW with stale identity
+	// metadata and err == nil) without rechecking expirationTime and without
+	// retrying. The follower must instead retry the remote call, exactly like
+	// when no cache entry is present.
+	t.Run("StaleExpiredEntriesAreNotReusedByFollowers", func(t *testing.T) {
+		client := mock.NewMockClientConnInterface(ctrl)
+		clock := mock.NewMockClock(ctrl)
+
+		authenticator := auth.NewRemoteRequestHeadersAuthenticator(
+			client,
+			structpb.NewStringValue("auth-scope"),
+			clock,
+			eviction.NewLRUSet[auth.RemoteRequestHeadersAuthenticatorCacheKey](),
+			100,
+		)
+		headers := map[string][]string{"Authorization": {"allow"}}
+
+		// Phase 1: prime the cache with an ALLOW that expires at t=1001.
+		clock.EXPECT().Now().Return(time.Unix(1000, 0))
+		client.EXPECT().Invoke(
+			ctx, "/buildbarn.auth.Authentication/Authenticate", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+			proto.Merge(reply.(proto.Message), &auth_pb.AuthenticateResponse{
+				Verdict: &auth_pb.AuthenticateResponse_Allow{
+					Allow: &auth_pb.AuthenticationMetadata{
+						Public: structpb.NewStringValue("You're totally who you say you are: allow"),
+					},
+				},
+				CacheExpirationTime: timestamppb.New(time.Unix(1001, 0)),
+			})
+			return nil
+		})
+		authMetadata, err := authenticator.Authenticate(ctx, headers)
+		require.NoError(t, err)
+		require.Equal(t, map[string]any{
+			"public": "You're totally who you say you are: allow",
+		}, authMetadata.GetRaw())
+
+		// Phase 2: the cache entry has expired (now=1002 > 1001). A burst of
+		// concurrent identical requests is issued. The leader's RPC fails
+		// (Unavailable), so the leader stores no fresh cache entry and the
+		// old expired ALLOW remains in cachedResponses. The follower must
+		// not silently reuse that expired ALLOW (with its stale identity).
+		clock.EXPECT().Now().Return(time.Unix(1002, 0)).AnyTimes()
+
+		authCalled := make(chan struct{})
+		authRelease := make(chan struct{})
+
+		// First RPC (the leader): blocks until released, then fails.
+		client.EXPECT().Invoke(
+			ctx, "/buildbarn.auth.Authentication/Authenticate", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+			authCalled <- struct{}{}
+			<-authRelease
+			return status.Error(codes.Unavailable, "Server offline")
+		})
+		// Second RPC (the follower's retry): succeeds with a DENY that is
+		// distinct from the stale ALLOW, so the follower's verdict
+		// unambiguously proves it retried instead of returning the stale.
+		client.EXPECT().Invoke(
+			ctx, "/buildbarn.auth.Authentication/Authenticate", gomock.Any(), gomock.Any(), gomock.Any(),
+		).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+			proto.Merge(reply.(proto.Message), &auth_pb.AuthenticateResponse{
+				Verdict: &auth_pb.AuthenticateResponse_Deny{
+					Deny: "revoked",
+				},
+				CacheExpirationTime: timestamppb.New(time.Unix(1003, 0)),
+			})
+			return nil
+		})
+
+		type result struct {
+			authMetadata *auth.AuthenticationMetadata
+			err          error
+		}
+		leaderResult := make(chan result, 1)
+		followerResult := make(chan result, 1)
+
+		go func() {
+			am, err := authenticator.Authenticate(ctx, headers)
+			leaderResult <- result{authMetadata: am, err: err}
+		}()
+		<-authCalled // The leader's RPC has started; it owns the pending request.
+
+		go func() {
+			am, err := authenticator.Authenticate(ctx, headers)
+			followerResult <- result{authMetadata: am, err: err}
+		}()
+		// Give the follower a moment to register against the leader's
+		// pending request before releasing the leader.
+		time.Sleep(100 * time.Millisecond)
+
+		close(authRelease)
+
+		leaderRes := <-leaderResult
+		testutil.RequireEqualStatus(
+			t,
+			status.Error(codes.Unauthenticated, "Remote authentication failed: Server offline"),
+			leaderRes.err,
+		)
+
+		followerRes := <-followerResult
+		// With the bug, the follower would return the expired ALLOW
+		// (stale metadata, nil error) and no second RPC would occur. With
+		// the fix, the follower retries and observes the DENY.
+		require.Nil(t, followerRes.authMetadata)
+		testutil.RequireEqualStatus(
+			t,
+			status.Error(codes.Unauthenticated, "revoked"),
+			followerRes.err,
+		)
+	})
 }

@@ -3,6 +3,7 @@ package completenesschecking_test
 import (
 	"bytes"
 	"context"
+	"runtime"
 	"testing"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
@@ -273,6 +274,98 @@ func TestCompletenessCheckingBlobAccess(t *testing.T) {
 
 		_, err := completenessCheckingBlobAccess.Get(ctx, actionDigest)
 		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Combined size of all output directories exceeds maximum limit of 10000 bytes"), err)
+	})
+
+	// A malicious client can store an ActionResult that references a
+	// tiny Tree blob whose protobuf field header declares an
+	// arbitrarily large embedded Directory size, even though the
+	// blob itself contains no payload. Before the maximumMessageSizeBytes
+	// cap was enforced prior to the allocation, this caused
+	// make([]byte, sizeBytes) to allocate an attacker-chosen number
+	// of bytes (e.g. 512 MiB for a 6-byte blob) before any read was
+	// attempted, leading to remote denial of service and, with
+	// large enough declared sizes, an unrecoverable
+	// "fatal error: out of memory" crash of the entire bb_storage
+	// process.
+	oversizedFieldLength := []byte{
+		// Varint encoding of 2^29 = 536870912, with continuation
+		// bits set on every byte except the last.
+		0x80, 0x80, 0x80, 0x80, 0x02,
+	}
+
+	t.Run("GetTreeCraftedOversizedRootField", func(t *testing.T) {
+		// Verify that a Tree whose root field (field number 1,
+		// wire type 2 / BytesType, tag byte 0x0a) header declares
+		// a size above maximumMessageSizeBytes is rejected before
+		// any allocation, so the entry is treated as a cache miss
+		// and no oversized slice is allocated.
+		craftedTree := append(
+			[]byte{0x0a}, // tag: Tree.root (field 1, BytesType)
+			oversizedFieldLength...,
+		)
+		require.Len(t, craftedTree, 6)
+
+		actionCache.EXPECT().Get(ctx, actionDigest).Return(
+			&remoteexecution.ActionResult{
+				OutputDirectories: []*remoteexecution.OutputDirectory{
+					{
+						Path: "bazel-out/foo",
+						TreeDigest: &remoteexecution.Digest{
+							Hash:      "726de073833eb19ebc8922478577c3d2",
+							SizeBytes: int64(len(craftedTree)),
+						},
+					},
+				},
+			},
+			nil,
+		)
+		treeDigest := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "726de073833eb19ebc8922478577c3d2", int64(len(craftedTree)))
+		treeReader.EXPECT().ReadStream(ctx, treeDigest).Return(bytes.NewReader(craftedTree), nil)
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := completenessCheckingBlobAccess.Get(ctx, actionDigest)
+		runtime.ReadMemStats(&after)
+
+		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Output directory \"bazel-out/foo\": Field with number 1 at offset 6 size 536870912: Directory size 536870912 exceeds maximum of 1000"), err)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "Crafted Tree with oversized root field must not trigger a large allocation")
+	})
+
+	t.Run("GetTreeCraftedOversizedChildrenField", func(t *testing.T) {
+		// Same as above, but targeting the children field
+		// (field number 2, tag byte 0x12). Both Tree.root and
+		// Tree.children are populated by workers, so both need to
+		// be guarded.
+		craftedTree := append(
+			[]byte{0x12}, // tag: Tree.children (field 2, BytesType)
+			oversizedFieldLength...,
+		)
+		require.Len(t, craftedTree, 6)
+
+		actionCache.EXPECT().Get(ctx, actionDigest).Return(
+			&remoteexecution.ActionResult{
+				OutputDirectories: []*remoteexecution.OutputDirectory{
+					{
+						Path: "bazel-out/foo",
+						TreeDigest: &remoteexecution.Digest{
+							Hash:      "c6db638dce3e3b28baf55caa4d59a795",
+							SizeBytes: int64(len(craftedTree)),
+						},
+					},
+				},
+			},
+			nil,
+		)
+		treeDigest := digest.MustNewDigest("hello", remoteexecution.DigestFunction_MD5, "c6db638dce3e3b28baf55caa4d59a795", int64(len(craftedTree)))
+		treeReader.EXPECT().ReadStream(ctx, treeDigest).Return(bytes.NewReader(craftedTree), nil)
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := completenessCheckingBlobAccess.Get(ctx, actionDigest)
+		runtime.ReadMemStats(&after)
+
+		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "Output directory \"bazel-out/foo\": Field with number 2 at offset 6 size 536870912: Directory size 536870912 exceeds maximum of 1000"), err)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "Crafted Tree with oversized children field must not trigger a large allocation")
 	})
 
 	t.Run("Success", func(t *testing.T) {

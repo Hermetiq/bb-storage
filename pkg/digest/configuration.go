@@ -5,12 +5,18 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/eviction"
 	pb "github.com/buildbarn/bb-storage/pkg/proto/configuration/digest"
 	"github.com/buildbarn/bb-storage/pkg/util"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // NewExistenceCacheFromConfiguration is identical to
 // NewExistenceCache(), except that it takes a specification for the
 // object to be created from a configuration file message.
 func NewExistenceCacheFromConfiguration(configuration *pb.ExistenceCacheConfiguration, keyFormat KeyFormat, name string) (*ExistenceCache, error) {
+	if configuration.CacheSize <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "cache_size must be greater than zero")
+	}
 	cacheDuration := configuration.CacheDuration
 	if err := cacheDuration.CheckValid(); err != nil {
 		return nil, util.StatusWrap(err, "Cache duration")
