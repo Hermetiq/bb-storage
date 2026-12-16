@@ -25,6 +25,7 @@ go_library(
         "//pkg/jmespath",
         "//pkg/jwt",
         "//pkg/program",
+        "//pkg/proto/auth",
         "//pkg/proto/configuration/http/server",
         "//pkg/proto/http/oidc",
         "//pkg/random",
