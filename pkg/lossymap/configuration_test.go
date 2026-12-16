@@ -39,7 +39,7 @@ func (f *stubRecordArrayFactory) GetBlockDeviceBackedRecordSize() int {
 	return f.blockDeviceBackedRecordSize
 }
 
-func (f *stubRecordArrayFactory) NewInMemoryRecordArray(entries int) lossymap.RecordArray[int, int, struct{}] {
+func (*stubRecordArrayFactory) NewInMemoryRecordArray(entries int) lossymap.RecordArray[int, int, struct{}] {
 	return lossymap.NewSimpleRecordArray[int, int](entries)
 }
 
