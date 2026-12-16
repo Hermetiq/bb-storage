@@ -90,6 +90,10 @@ func NewHashMapFromConfiguration[TKey comparable, TValue, TExpirationData any](
 		return nil, nil, status.Error(codes.InvalidArgument, "No backend provided")
 	}
 
+	if recordCount < 1 {
+		return nil, nil, status.Error(codes.InvalidArgument, "Hash map must have room for at least one record")
+	}
+
 	// Considering that HashMap uses simple modulo arithmetic to
 	// store entries in the RecordArray, ensure that the size that
 	// is used is prime. This causes the best dispersion of hash
