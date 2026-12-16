@@ -100,8 +100,11 @@ type clientTraceRPCStateKeyType struct{}
 
 // clientTraceRPCState holds per-RPC state for
 // clientTraceAttributesStatsHandler. A fresh instance is attached to the
-// context in TagRPC for each RPC attempt. HandleRPC for a single RPC is
-// never invoked concurrently with itself, so its fields need no locking.
+// context in TagRPC for each RPC attempt. A streaming RPC may send and
+// receive messages at the same time, in which case HandleRPC is called
+// concurrently. No locking is needed, as gotRequest is only accessed when
+// sending, gotResponse is only accessed when receiving, and neither
+// happens concurrently with itself.
 type clientTraceRPCState struct {
 	method      *methodTraceAttributesExtractor
 	gotRequest  bool
