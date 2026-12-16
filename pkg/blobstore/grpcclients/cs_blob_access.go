@@ -3,12 +3,13 @@ package grpcclients
 import (
 	"context"
 	"slices"
-	"sync/atomic"
+	"sync"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/chunk"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	"github.com/buildbarn/bb-storage/pkg/eviction"
 	"github.com/buildbarn/bb-storage/pkg/util"
 
 	"golang.org/x/sync/errgroup"
@@ -22,9 +23,20 @@ type csBlobAccess struct {
 	blobstore.NonPrefetchingBlobAccess
 	contentAddressableStorageClient remoteexecution.ContentAddressableStorageClient
 	capabilitiesClient              remoteexecution.CapabilitiesClient
-	supportedCompressors            atomic.Pointer[[]remoteexecution.Compressor_Value]
 	preferCompression               bool
+
+	// Whether the server supports ZSTD compression, by instance
+	// name. Servers may return different capabilities for each of
+	// them.
+	lock        sync.RWMutex
+	zstdSupport map[digest.InstanceName]bool
+	evictionSet eviction.Set[digest.InstanceName]
 }
+
+// maximumCachedInstanceNames is the number of instance names for which
+// csBlobAccess remembers whether the server supports compression.
+// Instance names are chosen by clients, so their number must be limited.
+const maximumCachedInstanceNames = 1000
 
 // NewCSBlobAccess creates a BlobAccess handle that relays any requests
 // to a gRPC service that implements the
@@ -39,27 +51,50 @@ func NewCSBlobAccess(client grpc.ClientConnInterface, preferCompression bool) bl
 		contentAddressableStorageClient: remoteexecution.NewContentAddressableStorageClient(client),
 		capabilitiesClient:              remoteexecution.NewCapabilitiesClient(client),
 		preferCompression:               preferCompression,
+		zstdSupport:                     map[digest.InstanceName]bool{},
+		evictionSet:                     eviction.NewFIFOSet[digest.InstanceName](),
 	}
 }
 
 // shouldUseZSTDCompression checks if ZSTD compression should be used.
-// It ensures GetCapabilities has been called to negotiate compression support.
+// It calls GetCapabilities() to negotiate compression support if this
+// hasn't been done for the digest's instance name.
 func (ba *csBlobAccess) shouldUseZSTDCompression(ctx context.Context, digest digest.Digest) (bool, error) {
 	if !ba.preferCompression {
 		return false, nil
 	}
 
-	supportedCompressors := ba.supportedCompressors.Load()
-	if supportedCompressors == nil {
-		// Call GetCapabilities to check server support. GetCapabilities
-		// will populate the supported compressors atomic.
-		if _, err := ba.GetCapabilities(ctx, digest.GetDigestFunction().GetInstanceName()); err != nil {
-			return false, err
-		}
-		supportedCompressors = ba.supportedCompressors.Load()
+	instanceName := digest.GetInstanceName()
+	ba.lock.RLock()
+	supported, ok := ba.zstdSupport[instanceName]
+	ba.lock.RUnlock()
+	if ok {
+		return supported, nil
 	}
 
-	return slices.Contains(*supportedCompressors, remoteexecution.Compressor_ZSTD), nil
+	serverCapabilities, err := ba.getValidServerCapabilities(ctx, instanceName)
+	if err != nil {
+		return false, err
+	}
+	return supportsZSTD(serverCapabilities.CacheCapabilities), nil
+}
+
+func supportsZSTD(cacheCapabilities *remoteexecution.CacheCapabilities) bool {
+	return slices.Contains(cacheCapabilities.SupportedCompressors, remoteexecution.Compressor_ZSTD)
+}
+
+func (ba *csBlobAccess) setZSTDSupport(instanceName digest.InstanceName, supported bool) {
+	ba.lock.Lock()
+	defer ba.lock.Unlock()
+
+	if _, ok := ba.zstdSupport[instanceName]; !ok {
+		if len(ba.zstdSupport) >= maximumCachedInstanceNames {
+			delete(ba.zstdSupport, ba.evictionSet.Peek())
+			ba.evictionSet.Remove()
+		}
+		ba.evictionSet.Insert(instanceName)
+	}
+	ba.zstdSupport[instanceName] = supported
 }
 
 func (ba *csBlobAccess) Get(ctx context.Context, digest digest.Digest) (*chunk.Chunk, error) {
@@ -210,7 +245,11 @@ func findMissingBlobsInternal(ctx context.Context, digests digest.Set, cas remot
 	return digest.GetUnion(missingPerBatch), nil
 }
 
-func (ba *csBlobAccess) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
+// getValidServerCapabilities obtains the capabilities of the server for
+// an instance name, and checks that they include the features that are
+// needed to access chunks. If so, it remembers whether compression is
+// supported.
+func (ba *csBlobAccess) getValidServerCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
 	serverCapabilities, err := getServerCapabilitiesWithCacheCapabilities(ctx, ba.capabilitiesClient, instanceName)
 	if err != nil {
 		return nil, err
@@ -218,23 +257,32 @@ func (ba *csBlobAccess) GetCapabilities(ctx context.Context, instanceName digest
 
 	cacheCapabilities := serverCapabilities.CacheCapabilities
 
-	// Store supported compressors for compression negotiation.
-	ba.supportedCompressors.Store(&cacheCapabilities.SupportedCompressors)
-
 	if !cacheCapabilities.SplitBlobSupport {
 		return nil, status.Errorf(codes.Internal, "Upstream server does not support split blob requests")
 	}
 	if !cacheCapabilities.SpliceBlobSupport {
 		return nil, status.Errorf(codes.Internal, "Upstream server does not support splice blob requests")
 	}
-	repMaxCdcParams := cacheCapabilities.RepMaxCdcParams
-	if repMaxCdcParams == nil {
+	if cacheCapabilities.RepMaxCdcParams == nil {
 		return nil, status.Errorf(codes.Internal, "Upstream server does not support RepMaxCDC")
+	}
+
+	if ba.preferCompression {
+		ba.setZSTDSupport(instanceName, supportsZSTD(cacheCapabilities))
+	}
+	return serverCapabilities, nil
+}
+
+func (ba *csBlobAccess) GetCapabilities(ctx context.Context, instanceName digest.InstanceName) (*remoteexecution.ServerCapabilities, error) {
+	serverCapabilities, err := ba.getValidServerCapabilities(ctx, instanceName)
+	if err != nil {
+		return nil, err
 	}
 
 	// Only return fields that pertain to the Content Addressable
 	// Storage. Don't set 'max_batch_total_size_bytes', as we don't
 	// issue batch operations.
+	cacheCapabilities := serverCapabilities.CacheCapabilities
 	return &remoteexecution.ServerCapabilities{
 		CacheCapabilities: &remoteexecution.CacheCapabilities{
 			DigestFunctions: digest.RemoveUnsupportedDigestFunctions(cacheCapabilities.DigestFunctions),
