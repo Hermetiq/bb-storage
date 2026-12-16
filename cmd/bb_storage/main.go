@@ -52,7 +52,10 @@ func main() {
 		}
 
 		// Create a process-wide ZSTD compression pool.
-		zstdPool := bb_zstd.NewPoolFromConfiguration(configuration.ZstdPool)
+		zstdPool, err := bb_zstd.NewPoolFromConfiguration(configuration.ZstdPool)
+		if err != nil {
+			return util.StatusWrap(err, "Failed to create ZSTD compression pool")
+		}
 
 		// Providers for data returned by ServerCapabilities.cache_capabilities
 		// as part of the GetCapabilities() call. We permit these calls
