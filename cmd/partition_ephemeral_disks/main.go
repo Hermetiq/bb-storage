@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/buildbarn/bb-storage/pkg/proto/configuration/partition_ephemeral_disks"
 	"github.com/buildbarn/bb-storage/pkg/util"
@@ -32,6 +35,46 @@ func run(command string, arguments ...string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// runCapture is like run, but also returns the stderr output so callers
+// can distinguish benign LVM2 conditions (such as a logical volume
+// already existing) from real failures. LVM2 uses the same exit code 5
+// (ECMD_FAILED) for every runtime failure, so the stderr message is the
+// only way to tell them apart. This requires that messages aren't
+// translated. stderr is still streamed to the parent process for
+// observability.
+func runCapture(command string, arguments ...string) ([]byte, error) {
+	cmd := exec.Command(command, arguments...)
+	cmd.Env = append(cmd.Environ(), "DM_DISABLE_UDEV=y", "LC_ALL=C")
+	cmd.Stdout = os.Stdout
+	var stderr bytes.Buffer
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+	err := cmd.Run()
+	return stderr.Bytes(), err
+}
+
+// isVolumeGroupMissingError reports whether err is the benign "volume
+// group not found" condition that means the volume group still has to
+// be created. Messages about other objects that can't be found, such as
+// physical volumes, indicate an actual failure.
+func isVolumeGroupMissingError(err error, stderr []byte, volumeGroupName string) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+		return false
+	}
+	return strings.Contains(string(stderr), fmt.Sprintf("Volume group %#v not found", volumeGroupName))
+}
+
+// isLogicalVolumeAlreadyExistsError reports whether err is the benign
+// "logical volume already exists" condition that means lvcreate can be
+// skipped idempotently.
+func isLogicalVolumeAlreadyExistsError(err error, stderr []byte) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+		return false
+	}
+	return strings.Contains(string(stderr), "already exists in volume group")
 }
 
 func main() {
@@ -62,9 +105,8 @@ func main() {
 
 	// Create the volume group if needed.
 	volumeGroupName := "ephemeral"
-	if err := run("vgs", volumeGroupName); err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+	if stderr, err := runCapture("vgs", volumeGroupName); err != nil {
+		if !isVolumeGroupMissingError(err, stderr, volumeGroupName) {
 			log.Fatalf("Failed to determine existence of volume group %#v: %s", volumeGroupName, err)
 		}
 
@@ -99,15 +141,15 @@ func main() {
 		}
 	}
 	for _, partition := range configuration.Partitions {
-		if err := run("lvcreate", append(
+		stderr, err := runCapture("lvcreate", append(
 			append([]string(nil), baseArguments...),
 			"--extents", fmt.Sprintf("%d%%VG", partition.SizePercentage),
 			"--name", partition.Name,
 			"--wipesignatures", "n",
 			volumeGroupName,
-		)...); err != nil {
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+		)...)
+		if err != nil {
+			if !isLogicalVolumeAlreadyExistsError(err, stderr) {
 				log.Fatalf("Failed to create logical volume %#v: %s", partition.Name, err)
 			}
 		}
