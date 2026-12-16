@@ -2,14 +2,19 @@ package chunk_test
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/chunk"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	"github.com/buildbarn/bb-storage/pkg/testutil"
+	"github.com/buildbarn/bb-storage/pkg/util"
 	"github.com/stretchr/testify/require"
 
 	"google.golang.org/grpc/codes"
@@ -214,6 +219,74 @@ func TestReaderFromDigestsBufferExceedsBlob(t *testing.T) {
 	n, err = r.Read(buf)
 	require.Equal(t, 0, n)
 	require.Equal(t, io.EOF, err)
+}
+
+// concurrencyTrackingReader counts how many reads are in progress at
+// the same time. Like an actual storage backend, it fails reads whose
+// context has been canceled.
+type concurrencyTrackingReader struct {
+	*fakeChunkBytesReader
+	current atomic.Int32
+	maximum atomic.Int32
+}
+
+func (r *concurrencyTrackingReader) Read(ctx context.Context, d digest.Digest) ([]byte, error) {
+	current := r.current.Add(1)
+	defer r.current.Add(-1)
+	for maximum := r.maximum.Load(); current > maximum && !r.maximum.CompareAndSwap(maximum, current); {
+		maximum = r.maximum.Load()
+	}
+	if err := util.StatusFromContext(ctx); err != nil {
+		return nil, err
+	}
+	runtime.Gosched()
+	return r.fakeChunkBytesReader.Read(ctx, d)
+}
+
+// TestReaderFromDigestsManyChunks verifies that a single large read
+// doesn't fetch all of the chunks it covers at the same time, and still
+// returns all of their data.
+func TestReaderFromDigestsManyChunks(t *testing.T) {
+	chunks := make([]string, 0, 100)
+	for i := range 100 {
+		chunks = append(chunks, fmt.Sprintf("Chunk %d", i))
+	}
+	fake, digests := newFakeChunkBytesReader(t, chunks...)
+	r := &concurrencyTrackingReader{fakeChunkBytesReader: fake}
+
+	expected := strings.Join(chunks, "")
+	actual := make([]byte, len(expected))
+	_, err := io.ReadFull(chunk.NewReaderFromDigests(context.Background(), digests, r), actual)
+	require.NoError(t, err)
+	require.Equal(t, expected, string(actual))
+	require.LessOrEqual(t, r.maximum.Load(), int32(8))
+}
+
+// TestReaderFromDigestsLargeRead verifies that a read that is larger
+// than what the reader is willing to hold in memory is satisfied in
+// multiple steps: data belonging to earlier steps is returned, even if
+// fetching a later chunk fails.
+func TestReaderFromDigestsLargeRead(t *testing.T) {
+	const chunkSizeBytes = 12 << 20
+	chunks := make([]string, 0, 4)
+	for _, c := range []string{"A", "B", "C", "D"} {
+		chunks = append(chunks, strings.Repeat(c, chunkSizeBytes))
+	}
+	fake, digests := newFakeChunkBytesReader(t, chunks...)
+	fake.errs[digests[3]] = status.Error(codes.Unavailable, "Server offline")
+
+	r := chunk.NewReaderFromDigests(context.Background(), digests, fake)
+	actual := make([]byte, 4*chunkSizeBytes)
+	n, err := r.Read(actual)
+	testutil.RequireEqualStatus(t, status.Error(codes.Unavailable, "Failed to fetch chunk at index 3: Server offline"), err)
+	require.Equal(t, 3*chunkSizeBytes, n)
+
+	// Retrying should continue where the previous read stopped.
+	delete(fake.errs, digests[3])
+	n, err = io.ReadFull(r, actual[n:])
+	require.NoError(t, err)
+	require.Equal(t, chunkSizeBytes, n)
+	require.True(t, strings.Join(chunks, "") == string(actual))
 }
 
 // FuzzReaderFromDigests verifies that the reader yields the
