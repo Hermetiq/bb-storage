@@ -6,10 +6,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/chunk"
+	"github.com/buildbarn/bb-storage/pkg/cas/reader"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	"github.com/buildbarn/bb-storage/pkg/util"
 	"github.com/stretchr/testify/require"
 
 	"google.golang.org/grpc/codes"
@@ -214,6 +217,281 @@ func TestReaderFromDigestsBufferExceedsBlob(t *testing.T) {
 	n, err = r.Read(buf)
 	require.Equal(t, 0, n)
 	require.Equal(t, io.EOF, err)
+}
+
+// instrumentedChunkBytesReader is a reader.Reader[[]byte] that wraps
+// another and tracks the number of concurrent fetches and the bytes in
+// flight, for verifying that prefetch bounds both. When block is
+// non-nil, every fetch blocks on it being closed (or its context being
+// cancelled) before returning, so tests can observe concurrency.
+type instrumentedChunkBytesReader struct {
+	inner reader.Reader[[]byte]
+
+	lock             sync.Mutex
+	maxConcurrent    int
+	concurrent       int
+	maxBytesInFlight int64
+	bytesInFlight    int64
+
+	block chan struct{}
+}
+
+func (r *instrumentedChunkBytesReader) Read(ctx context.Context, d digest.Digest) ([]byte, error) {
+	r.lock.Lock()
+	r.concurrent++
+	if r.concurrent > r.maxConcurrent {
+		r.maxConcurrent = r.concurrent
+	}
+	r.bytesInFlight += d.GetSizeBytes()
+	if r.bytesInFlight > r.maxBytesInFlight {
+		r.maxBytesInFlight = r.bytesInFlight
+	}
+	block := r.block
+	r.lock.Unlock()
+
+	defer func() {
+		r.lock.Lock()
+		r.concurrent--
+		r.bytesInFlight -= d.GetSizeBytes()
+		r.lock.Unlock()
+	}()
+
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, util.StatusFromContext(ctx)
+		}
+	}
+	return r.inner.Read(ctx, d)
+}
+
+// TestReaderFromDigestsBoundedConcurrency verifies that the number of
+// concurrent chunk fetches is bounded by MaximumChunksInFlightPerReader
+// even when the caller requests a buffer that would require many more
+// chunks to fill.
+func TestReaderFromDigestsBoundedConcurrency(t *testing.T) {
+	// 32 chunks of 1 byte each, pool of 1 MiB (room for all of them
+	// by bytes). Concurrency is therefore bounded by the per-reader
+	// slot limit, not the byte pool.
+	chunks := make([]string, 32)
+	for i := range chunks {
+		chunks[i] = string(rune('A' + i))
+	}
+	inner, chunkDigests := newFakeChunkBytesReader(t, chunks...)
+
+	r := &instrumentedChunkBytesReader{inner: inner, block: make(chan struct{})}
+	reader := chunk.NewReaderFromDigestsWithMaximumBytesInFlight(
+		context.Background(), chunkDigests, r, 1<<20,
+	)
+
+	buf := make([]byte, 32)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		io.ReadFull(reader, buf)
+	}()
+
+	// Wait for at least one fetch to start blocking.
+	require.Eventually(t, func() bool {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return r.concurrent > 0
+	}, 5*time.Second, time.Millisecond)
+
+	close(r.block)
+	<-done
+
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	require.LessOrEqual(t, r.maxConcurrent, chunk.MaximumChunksInFlightPerReader)
+	require.Equal(t, chunk.MaximumChunksInFlightPerReader, r.maxConcurrent)
+}
+
+// TestReaderFromDigestsBoundedBytesInFlight verifies that the bytes in
+// flight are bounded by the pool size, even when the caller's read
+// buffer is much larger.
+func TestReaderFromDigestsBoundedBytesInFlight(t *testing.T) {
+	// 16 chunks of 1 KiB each, pool of 4 KiB. The byte bound limits
+	// concurrent fetches to 4 even though MaximumChunksInFlightPerReader
+	// is 8.
+	const chunkSize = 1024
+	chunks := make([]string, 16)
+	for i := range chunks {
+		chunks[i] = strings.Repeat(string(rune('A'+i)), chunkSize)
+	}
+	inner, chunkDigests := newFakeChunkBytesReader(t, chunks...)
+
+	r := &instrumentedChunkBytesReader{inner: inner, block: make(chan struct{})}
+	reader := chunk.NewReaderFromDigestsWithMaximumBytesInFlight(
+		context.Background(), chunkDigests, r, 4*int64(chunkSize),
+	)
+
+	buf := make([]byte, 16*chunkSize)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		io.ReadFull(reader, buf)
+	}()
+
+	require.Eventually(t, func() bool {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return r.concurrent > 0
+	}, 5*time.Second, time.Millisecond)
+
+	close(r.block)
+	<-done
+
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	require.LessOrEqual(t, r.maxBytesInFlight, 4*int64(chunkSize))
+	require.LessOrEqual(t, r.maxConcurrent, 4)
+}
+
+// TestReaderFromDigestsOversizedChunkFetchedOnItsOwn verifies that a
+// chunk larger than the whole pool is still fetched, on its own (i.e.
+// serially), so reads complete correctly and never deadlock.
+func TestReaderFromDigestsOversizedChunkFetchedOnItsOwn(t *testing.T) {
+	// Each chunk is 2 KiB, pool is 1 KiB: every chunk is larger than
+	// the pool and must be fetched on its own.
+	const chunkSize = 2048
+	chunks := []string{
+		strings.Repeat("A", chunkSize),
+		strings.Repeat("B", chunkSize),
+		strings.Repeat("C", chunkSize),
+	}
+	inner, chunkDigests := newFakeChunkBytesReader(t, chunks...)
+
+	r := &instrumentedChunkBytesReader{inner: inner}
+	reader := chunk.NewReaderFromDigestsWithMaximumBytesInFlight(
+		context.Background(), chunkDigests, r, chunkSize/2,
+	)
+
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, chunks[0]+chunks[1]+chunks[2], string(data))
+
+	// Each chunk is fetched on its own, so never more than one
+	// concurrent fetch.
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	require.Equal(t, 1, r.maxConcurrent)
+}
+
+// TestReaderFromDigestsPoolFullFetchedOnItsOwn verifies that a chunk
+// that doesn't fit in the pool because the pool is full of earlier
+// fetches is fetched on its own after the current batch drains.
+func TestReaderFromDigestsPoolFullFetchedOnItsOwn(t *testing.T) {
+	// Pool fits exactly two chunks. The third chunk is fetched on its
+	// own while the pool is full of the first two.
+	const chunkSize = 64
+	chunks := []string{
+		strings.Repeat("A", chunkSize),
+		strings.Repeat("B", chunkSize),
+		strings.Repeat("C", chunkSize),
+	}
+	inner, chunkDigests := newFakeChunkBytesReader(t, chunks...)
+
+	r := &instrumentedChunkBytesReader{inner: inner, block: make(chan struct{})}
+	reader := chunk.NewReaderFromDigestsWithMaximumBytesInFlight(
+		context.Background(), chunkDigests, r, 2*int64(chunkSize),
+	)
+
+	buf := make([]byte, 3*chunkSize)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		io.ReadFull(reader, buf)
+	}()
+
+	require.Eventually(t, func() bool {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return r.concurrent == 2
+	}, 5*time.Second, time.Millisecond)
+
+	close(r.block)
+	<-done
+
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	// Byte bound == pool size; concurrency never exceeds the byte
+	// bound's quotient of two chunks.
+	require.LessOrEqual(t, r.maxBytesInFlight, 2*int64(chunkSize))
+	require.LessOrEqual(t, r.maxConcurrent, 2)
+}
+
+// TestReaderFromDigestsErrorReleasesReservations verifies that a chunk
+// fetch that fails releases its byte reservation and slot, so the pool
+// is not drained and the next reader can use it.
+func TestReaderFromDigestsErrorReleasesReservations(t *testing.T) {
+	const chunkSize = 64
+	chunks := make([]string, 16)
+	for i := range chunks {
+		chunks[i] = strings.Repeat(string(rune('A'+i)), chunkSize)
+	}
+	inner, chunkDigests := newFakeChunkBytesReader(t, chunks...)
+	inner.errs[chunkDigests[3]] = status.Error(codes.NotFound, "Chunk not found")
+
+	r := &instrumentedChunkBytesReader{inner: inner}
+	reader := chunk.NewReaderFromDigestsWithMaximumBytesInFlight(
+		context.Background(), chunkDigests, r, 4*int64(chunkSize),
+	)
+
+	buf := make([]byte, 16*chunkSize)
+	_, err := io.ReadFull(reader, buf)
+	require.Equal(t, codes.NotFound, status.Code(err))
+
+	// Every fetch that started must have released its reservations.
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	require.Equal(t, int64(0), r.bytesInFlight)
+	require.Equal(t, 0, r.concurrent)
+}
+
+// TestReaderFromDigestsCancellationReleasesReservations verifies that
+// cancelling a read mid-fetch releases every reservation the in-flight
+// batch was holding, so the shared pool is not drained.
+func TestReaderFromDigestsCancellationReleasesReservations(t *testing.T) {
+	const chunkSize = 64
+	chunks := make([]string, 16)
+	for i := range chunks {
+		chunks[i] = strings.Repeat(string(rune('A'+i)), chunkSize)
+	}
+	inner, chunkDigests := newFakeChunkBytesReader(t, chunks...)
+
+	r := &instrumentedChunkBytesReader{inner: inner, block: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	reader := chunk.NewReaderFromDigestsWithMaximumBytesInFlight(
+		ctx, chunkDigests, r, 4*int64(chunkSize),
+	)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 16*chunkSize)
+		reader.Read(buf)
+	}()
+
+	require.Eventually(t, func() bool {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return r.concurrent > 0
+	}, 5*time.Second, time.Millisecond)
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read did not return after cancellation")
+	}
+
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	require.Equal(t, int64(0), r.bytesInFlight)
+	require.Equal(t, 0, r.concurrent)
 }
 
 // FuzzReaderFromDigests verifies that the reader yields the
