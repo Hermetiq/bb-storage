@@ -24,19 +24,27 @@ import (
 // lossymap.NewSimpleRecordArray of the requested size, while the
 // block-device path returns a minimal stub that is only needed to
 // satisfy the interface.
+//
+// When the block-device backend is exercised, the block device that
+// NewHashMapFromConfiguration opens internally is captured in the
+// blockDevice field. Tests use it to close the underlying file handle
+// so that t.TempDir() cleanup does not fail on Windows, where open
+// file handles prevent deletion.
 type stubRecordArrayFactory struct {
 	blockDeviceBackedRecordSize int
+	blockDevice                 blockdevice.BlockDevice
 }
 
-func (f stubRecordArrayFactory) GetBlockDeviceBackedRecordSize() int {
+func (f *stubRecordArrayFactory) GetBlockDeviceBackedRecordSize() int {
 	return f.blockDeviceBackedRecordSize
 }
 
-func (stubRecordArrayFactory) NewInMemoryRecordArray(entries int) lossymap.RecordArray[int, int, struct{}] {
+func (f *stubRecordArrayFactory) NewInMemoryRecordArray(entries int) lossymap.RecordArray[int, int, struct{}] {
 	return lossymap.NewSimpleRecordArray[int, int](entries)
 }
 
-func (stubRecordArrayFactory) NewBlockDeviceBackedRecordArray(_ blockdevice.BlockDevice) lossymap.RecordArray[int, int, struct{}] {
+func (f *stubRecordArrayFactory) NewBlockDeviceBackedRecordArray(blockDevice blockdevice.BlockDevice) lossymap.RecordArray[int, int, struct{}] {
+	f.blockDevice = blockDevice
 	return lossymap.NewSimpleRecordArray[int, int](0)
 }
 
@@ -59,7 +67,7 @@ func TestNewHashMapFromConfigurationInMemoryZeroEntries(t *testing.T) {
 				MaximumPutAttempts: 64,
 			}
 			_, _, err := lossymap.NewHashMapFromConfiguration[int, int, struct{}](
-				cfg, "test", stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
+				cfg, "test", &stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
 				hashKey, compareValues, false,
 			)
 			testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Hash map must have room for at least one record"), err)
@@ -78,7 +86,7 @@ func TestNewHashMapFromConfigurationInMemoryValid(t *testing.T) {
 				MaximumPutAttempts: 1,
 			}
 			m, syncer, err := lossymap.NewHashMapFromConfiguration[int, int, struct{}](
-				cfg, "test", stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
+				cfg, "test", &stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
 				hashKey, compareValues, false,
 			)
 			require.NoError(t, err)
@@ -97,7 +105,7 @@ func TestNewHashMapFromConfigurationNoBackend(t *testing.T) {
 		MaximumPutAttempts: 64,
 	}
 	_, _, err := lossymap.NewHashMapFromConfiguration[int, int, struct{}](
-		cfg, "test", stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
+		cfg, "test", &stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
 		hashKey, compareValues, false,
 	)
 	testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "No backend provided"), err)
@@ -105,7 +113,7 @@ func TestNewHashMapFromConfigurationNoBackend(t *testing.T) {
 
 func TestNewHashMapFromConfigurationNilConfig(t *testing.T) {
 	_, _, err := lossymap.NewHashMapFromConfiguration[int, int, struct{}](
-		nil, "test", stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
+		nil, "test", &stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
 		hashKey, compareValues, false,
 	)
 	testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "No configuration provided"), err)
@@ -134,7 +142,7 @@ func TestNewHashMapFromConfigurationProbeLimitsRegression(t *testing.T) {
 				MaximumPutAttempts: tc.put,
 			}
 			_, _, err := lossymap.NewHashMapFromConfiguration[int, int, struct{}](
-				cfg, "test", stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
+				cfg, "test", &stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
 				hashKey, compareValues, false,
 			)
 			testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, tc.message), err)
@@ -160,10 +168,14 @@ func TestNewHashMapFromConfigurationOnBlockDeviceZeroRecords(t *testing.T) {
 	}
 	// Use a record size larger than the block device to force
 	// recordCount to be zero through integer division.
+	factory := &stubRecordArrayFactory{blockDeviceBackedRecordSize: math.MaxInt}
 	_, _, err := lossymap.NewHashMapFromConfiguration[int, int, struct{}](
-		cfg, "test", stubRecordArrayFactory{blockDeviceBackedRecordSize: math.MaxInt},
+		cfg, "test", factory,
 		hashKey, compareValues, false,
 	)
+	if factory.blockDevice != nil {
+		t.Cleanup(func() { require.NoError(t, factory.blockDevice.Close()) })
+	}
 	testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Hash map must have room for at least one record"), err)
 }
 
@@ -183,12 +195,14 @@ func TestNewHashMapFromConfigurationOnBlockDeviceValid(t *testing.T) {
 		MaximumGetAttempts: 16,
 		MaximumPutAttempts: 64,
 	}
+	factory := &stubRecordArrayFactory{blockDeviceBackedRecordSize: 66}
 	m, syncer, err := lossymap.NewHashMapFromConfiguration[int, int, struct{}](
-		cfg, "test", stubRecordArrayFactory{blockDeviceBackedRecordSize: 66},
+		cfg, "test", factory,
 		hashKey, compareValues, false,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, m)
 	require.NotNil(t, syncer)
 	require.NoError(t, syncer())
+	t.Cleanup(func() { require.NoError(t, factory.blockDevice.Close()) })
 }
