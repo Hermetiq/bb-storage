@@ -225,7 +225,7 @@ func (nr *NestedBlobReplicator) Replicate(ctx context.Context) error {
 		// Replicate a single object.
 		nr.blobsReplicating++
 		nr.lock.Unlock()
-		nr.replicator.Replicate(ctx, blobToReplicate.digest.ToSingletonSet())
+		replicateErr := nr.replicator.Replicate(ctx, blobToReplicate.digest.ToSingletonSet())
 		err := blobToReplicate.expanderFunc(
 			ctx,
 			blobToReplicate.digest,
@@ -243,6 +243,10 @@ func (nr *NestedBlobReplicator) Replicate(ctx context.Context) error {
 		if err != nil {
 			nr.lock.Unlock()
 			return util.StatusWrapf(err, "Failed to replicate nested object %#v", blobToReplicate.digest)
+		}
+		if replicateErr != nil {
+			nr.lock.Unlock()
+			return util.StatusWrapf(replicateErr, "Failed to replicate blob %#v", blobToReplicate.digest)
 		}
 	}
 }
