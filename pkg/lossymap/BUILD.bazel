@@ -28,10 +28,16 @@ go_library(
 
 go_test(
     name = "lossymap_test",
-    srcs = ["hash_map_test.go"],
+    srcs = [
+        "configuration_test.go",
+        "hash_map_test.go",
+    ],
     deps = [
         ":lossymap",
         "//internal/mock",
+        "//pkg/blockdevice",
+        "//pkg/proto/configuration/blockdevice",
+        "//pkg/proto/configuration/lossymap",
         "//pkg/testutil",
         "@com_github_stretchr_testify//require",
         "@org_golang_google_grpc//codes",

@@ -81,3 +81,43 @@ func TestLocalKeyLocationMapAttemptLimits(t *testing.T) {
 		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, errorPrefix+"Maximum get attempts must be positive"), err)
 	})
 }
+
+func TestLocalKeyLocationMapZeroEntries(t *testing.T) {
+	creator := configuration.NewCSBlobAccessCreator(nil, 1<<20)
+	const errorPrefix = "Failed to create key-location map: "
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{
+			"ExplicitZero",
+			`{
+				"local": {
+					"keyLocationMap": {"inMemory": {"entries": 0}, "maximumGetAttempts": 16, "maximumPutAttempts": 64},
+					"oldBlocks": 8,
+					"currentBlocks": 24,
+					"newBlocks": 3,
+					"blocksInMemory": {"blockSizeBytes": 1024}
+				}
+			}`,
+		},
+		{
+			"OmittedEntries",
+			`{
+				"local": {
+					"keyLocationMap": {"inMemory": {}, "maximumGetAttempts": 16, "maximumPutAttempts": 64},
+					"oldBlocks": 8,
+					"currentBlocks": 24,
+					"newBlocks": 3,
+					"blocksInMemory": {"blockSizeBytes": 1024}
+				}
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := parseBlobAccessConfiguration(t, tc.config)
+			_, err := configuration.NewBlobAccessFromConfiguration(noopGroup{}, config, creator)
+			testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, errorPrefix+"Hash map must have room for at least one record"), err)
+		})
+	}
+}
