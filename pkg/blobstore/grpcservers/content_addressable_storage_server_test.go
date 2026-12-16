@@ -334,7 +334,8 @@ func TestContentAddressableStorageServerBatchUpdateBlobsZSTD(t *testing.T) {
 	chunkMappingStorage := mock.NewMockBlobAccess[chunk.Mapping](ctrl)
 	cdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 	readerPutter := mock.NewMockReaderPutter(ctrl)
-	zstdPool := zstd.NewPoolFromConfiguration(nil)
+	zstdPool, err := zstd.NewPoolFromConfiguration(nil)
+	require.NoError(t, err)
 
 	var compressed bytes.Buffer
 	encoder, err := zstdPool.NewEncoder(ctx, &compressed)
@@ -494,7 +495,8 @@ func TestContentAddressableStorageServerBatchReadBlobsEmptyBlob(t *testing.T) {
 			chunkStorage := mock.NewMockBlobAccess[*chunk.Chunk](ctrl)
 			chunkMappingStorage := mock.NewMockBlobAccess[chunk.Mapping](ctrl)
 			cdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
-			zstdPool := zstd.NewPoolFromConfiguration(nil)
+			zstdPool, err := zstd.NewPoolFromConfiguration(nil)
+			require.NoError(t, err)
 
 			// The empty blob is always present. Reading it yields
 			// empty data, possibly compressed, without contacting
@@ -547,7 +549,8 @@ func TestContentAddressableStorageServerBatchUpdateBlobsEmptyBlob(t *testing.T) 
 			chunkMappingStorage := mock.NewMockBlobAccess[chunk.Mapping](ctrl)
 			cdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 			readerPutter := mock.NewMockReaderPutter(ctrl)
-			zstdPool := zstd.NewPoolFromConfiguration(nil)
+			zstdPool, err := zstd.NewPoolFromConfiguration(nil)
+			require.NoError(t, err)
 
 			// The empty blob decomposes into no chunks at all.
 			// Uploading it succeeds without storing anything.
