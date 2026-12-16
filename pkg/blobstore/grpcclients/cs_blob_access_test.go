@@ -476,3 +476,367 @@ func TestCSBlobAccessFindMissing(t *testing.T) {
 		require.ElementsMatch(t, []int{blobstore.RecommendedFindMissingDigestsCount, 1}, batchSizes)
 	})
 }
+
+// expectGetCapabilitiesPerInstance installs an AnyTimes GetCapabilities
+// mock that dispatches on the request's instance name, returning the
+// compressors given by compressorsByInstance. The returned int pointer
+// counts how many GetCapabilities calls were made, so tests can assert
+// that caching avoids redundant negotiations.
+func expectGetCapabilitiesPerInstance(client *mock.MockClientConnInterface, compressorsByInstance map[string][]remoteexecution.Compressor_Value) *int {
+	count := 0
+	client.EXPECT().Invoke(
+		gomock.Any(),
+		"/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+		gomock.Any(),
+		gomock.Any(),
+		gomock.Any(),
+	).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+		count++
+		req := args.(*remoteexecution.GetCapabilitiesRequest)
+		proto.Merge(reply.(proto.Message), &remoteexecution.ServerCapabilities{
+			CacheCapabilities: &remoteexecution.CacheCapabilities{
+				DigestFunctions:      digest.SupportedDigestFunctions,
+				SupportedCompressors: compressorsByInstance[req.InstanceName],
+				SplitBlobSupport:     true,
+				SpliceBlobSupport:    true,
+				RepMaxCdcParams: &remoteexecution.RepMaxCdcParams{
+					MinChunkSizeBytes: 256 << 10,
+					HorizonSizeBytes:  8 * 256 << 10,
+				},
+			},
+		})
+		return nil
+	}).AnyTimes()
+	return &count
+}
+
+// expectBatchReadBlobsRecordingCompressor installs an AnyTimes
+// BatchReadBlobs mock that records the requested compressor for each
+// call, and replies with IDENTITY-compressed data whose digest matches.
+func expectBatchReadBlobsRecordingCompressor(client *mock.MockClientConnInterface) *[]remoteexecution.Compressor_Value {
+	requested := []remoteexecution.Compressor_Value{}
+	client.EXPECT().Invoke(
+		gomock.Any(),
+		"/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+		gomock.Any(),
+		gomock.Any(),
+		gomock.Any(),
+	).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+		req := args.(*remoteexecution.BatchReadBlobsRequest)
+		compressor := remoteexecution.Compressor_IDENTITY
+		if len(req.AcceptableCompressors) > 0 {
+			compressor = req.AcceptableCompressors[0]
+		}
+		requested = append(requested, compressor)
+		resp := reply.(*remoteexecution.BatchReadBlobsResponse)
+		resp.Responses = []*remoteexecution.BatchReadBlobsResponse_Response{
+			{
+				Digest:     req.Digests[0],
+				Data:       []byte("Hello"),
+				Status:     status.New(codes.OK, "").Proto(),
+				Compressor: remoteexecution.Compressor_IDENTITY,
+			},
+		}
+		return nil
+	}).AnyTimes()
+	return &requested
+}
+
+// expectBatchUpdateBlobsRecordingCompressor installs an AnyTimes
+// BatchUpdateBlobs mock that records the requested compressor for each
+// call and replies with success.
+func expectBatchUpdateBlobsRecordingCompressor(client *mock.MockClientConnInterface) *[]remoteexecution.Compressor_Value {
+	requested := []remoteexecution.Compressor_Value{}
+	client.EXPECT().Invoke(
+		gomock.Any(),
+		"/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+		gomock.Any(),
+		gomock.Any(),
+		gomock.Any(),
+	).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+		req := args.(*remoteexecution.BatchUpdateBlobsRequest)
+		compressor := remoteexecution.Compressor_IDENTITY
+		if len(req.Requests) > 0 {
+			compressor = req.Requests[0].Compressor
+		}
+		requested = append(requested, compressor)
+		resp := reply.(*remoteexecution.BatchUpdateBlobsResponse)
+		resp.Responses = []*remoteexecution.BatchUpdateBlobsResponse_Response{
+			{
+				Digest: req.Requests[0].Digest,
+				Status: status.New(codes.OK, "").Proto(),
+			},
+		}
+		return nil
+	}).AnyTimes()
+	return &requested
+}
+
+// TestCSBlobAccessCompressionPerInstanceName verifies that compressor
+// negotiation is cached per instance name, so capabilities negotiated
+// for one instance name never leak to another.
+func TestCSBlobAccessCompressionPerInstanceName(t *testing.T) {
+	// MD5("Hello"). Both instances reference the same blob bytes; only
+	// the instance name differs.
+	const hash = "8b1a9953c4611296a827abf8c47804d7"
+
+	t.Run("GetZSTDInstanceThenGetUncompressedInstance", func(t *testing.T) {
+		ctrl, ctx := gomock.WithContext(context.Background(), t)
+		client := mock.NewMockClientConnInterface(ctrl)
+		blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+		capsCount := expectGetCapabilitiesPerInstance(client, map[string][]remoteexecution.Compressor_Value{
+			"a": {remoteexecution.Compressor_ZSTD},
+			"b": {},
+		})
+		requested := expectBatchReadBlobsRecordingCompressor(client)
+
+		digestA := digest.MustNewDigest("a", remoteexecution.DigestFunction_MD5, hash, 5)
+		digestB := digest.MustNewDigest("b", remoteexecution.DigestFunction_MD5, hash, 5)
+
+		_, err := blobAccess.Get(ctx, digestA)
+		require.NoError(t, err)
+		_, err = blobAccess.Get(ctx, digestB)
+		require.NoError(t, err)
+
+		require.Equal(t, []remoteexecution.Compressor_Value{
+			remoteexecution.Compressor_ZSTD,
+			remoteexecution.Compressor_IDENTITY,
+		}, *requested)
+		require.Equal(t, 2, *capsCount, "each instance name must be negotiated independently")
+	})
+
+	t.Run("GetUncompressedInstanceThenGetZSTDInstance", func(t *testing.T) {
+		ctrl, ctx := gomock.WithContext(context.Background(), t)
+		client := mock.NewMockClientConnInterface(ctrl)
+		blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+		capsCount := expectGetCapabilitiesPerInstance(client, map[string][]remoteexecution.Compressor_Value{
+			"a": {remoteexecution.Compressor_ZSTD},
+			"b": {},
+		})
+		requested := expectBatchReadBlobsRecordingCompressor(client)
+
+		digestA := digest.MustNewDigest("a", remoteexecution.DigestFunction_MD5, hash, 5)
+		digestB := digest.MustNewDigest("b", remoteexecution.DigestFunction_MD5, hash, 5)
+
+		_, err := blobAccess.Get(ctx, digestB)
+		require.NoError(t, err)
+		_, err = blobAccess.Get(ctx, digestA)
+		require.NoError(t, err)
+
+		// Instance "a" must still use ZSTD even though "b" was
+		// negotiated first. Previously, the global cache slot was
+		// poisoned with "b"'s empty list, permanently disabling
+		// compression for "a".
+		require.Equal(t, []remoteexecution.Compressor_Value{
+			remoteexecution.Compressor_IDENTITY,
+			remoteexecution.Compressor_ZSTD,
+		}, *requested)
+		require.Equal(t, 2, *capsCount, "each instance name must be negotiated independently")
+	})
+
+	t.Run("ClientCapabilitiesRPCForOtherDoesNotPoisonMain", func(t *testing.T) {
+		ctrl, ctx := gomock.WithContext(context.Background(), t)
+		client := mock.NewMockClientConnInterface(ctrl)
+		blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+		capsCount := expectGetCapabilitiesPerInstance(client, map[string][]remoteexecution.Compressor_Value{
+			"other": {remoteexecution.Compressor_ZSTD},
+			"main":  {},
+		})
+		requested := expectBatchReadBlobsRecordingCompressor(client)
+
+		// A client-initiated Capabilities RPC for "other" caches its
+		// ZSTD-supporting capabilities.
+		_, err := blobAccess.GetCapabilities(ctx, util.Must(digest.NewInstanceName("other")))
+		require.NoError(t, err)
+
+		// A Get for "main" must negotiate "main"'s own capabilities and
+		// not reuse "other"'s ZSTD decision.
+		mainDigest := digest.MustNewDigest("main", remoteexecution.DigestFunction_MD5, hash, 5)
+		_, err = blobAccess.Get(ctx, mainDigest)
+		require.NoError(t, err)
+
+		require.Equal(t, []remoteexecution.Compressor_Value{
+			remoteexecution.Compressor_IDENTITY,
+		}, *requested)
+		require.Equal(t, 2, *capsCount, "main must be negotiated independently of other")
+	})
+
+	t.Run("RepeatedGetUsesCache", func(t *testing.T) {
+		ctrl, ctx := gomock.WithContext(context.Background(), t)
+		client := mock.NewMockClientConnInterface(ctrl)
+		blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+		capsCount := expectGetCapabilitiesPerInstance(client, map[string][]remoteexecution.Compressor_Value{
+			"a": {remoteexecution.Compressor_ZSTD},
+		})
+		requested := expectBatchReadBlobsRecordingCompressor(client)
+
+		digestA := digest.MustNewDigest("a", remoteexecution.DigestFunction_MD5, hash, 5)
+
+		_, err := blobAccess.Get(ctx, digestA)
+		require.NoError(t, err)
+		_, err = blobAccess.Get(ctx, digestA)
+		require.NoError(t, err)
+		_, err = blobAccess.Get(ctx, digestA)
+		require.NoError(t, err)
+
+		// "a" was negotiated once; subsequent Gets must reuse the
+		// cache rather than re-issuing GetCapabilities.
+		require.Equal(t, []remoteexecution.Compressor_Value{
+			remoteexecution.Compressor_ZSTD,
+			remoteexecution.Compressor_ZSTD,
+			remoteexecution.Compressor_ZSTD,
+		}, *requested)
+		require.Equal(t, 1, *capsCount, "cached capabilities must not be re-negotiated")
+	})
+}
+
+// TestCSBlobAccessPutCompressionPerInstanceName verifies the upload path
+// uses the compressor negotiated for the request's own instance name,
+// so an instance that does not advertise ZSTD never receives a
+// BatchUpdateBlobs request with Compressor=ZSTD (a spec violation a
+// conformant server is entitled to reject).
+func TestCSBlobAccessPutCompressionPerInstanceName(t *testing.T) {
+	const hash = "8b1a9953c4611296a827abf8c47804d7"
+
+	t.Run("ZSTDInstanceThenUncompressedInstance", func(t *testing.T) {
+		ctrl, ctx := gomock.WithContext(context.Background(), t)
+		client := mock.NewMockClientConnInterface(ctrl)
+		blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+		capsCount := expectGetCapabilitiesPerInstance(client, map[string][]remoteexecution.Compressor_Value{
+			"a": {remoteexecution.Compressor_ZSTD},
+			"b": {},
+		})
+		requested := expectBatchUpdateBlobsRecordingCompressor(client)
+
+		digestA := digest.MustNewDigest("a", remoteexecution.DigestFunction_MD5, hash, 5)
+		digestB := digest.MustNewDigest("b", remoteexecution.DigestFunction_MD5, hash, 5)
+
+		require.NoError(t, blobAccess.Put(ctx, digestA, chunk.NewChunk([]byte("Hello"))))
+		require.NoError(t, blobAccess.Put(ctx, digestB, chunk.NewChunk([]byte("Hello"))))
+
+		require.Equal(t, []remoteexecution.Compressor_Value{
+			remoteexecution.Compressor_ZSTD,
+			remoteexecution.Compressor_IDENTITY,
+		}, *requested)
+		require.Equal(t, 2, *capsCount)
+	})
+
+	t.Run("UncompressedInstanceThenZSTDInstance", func(t *testing.T) {
+		ctrl, ctx := gomock.WithContext(context.Background(), t)
+		client := mock.NewMockClientConnInterface(ctrl)
+		blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+		capsCount := expectGetCapabilitiesPerInstance(client, map[string][]remoteexecution.Compressor_Value{
+			"a": {remoteexecution.Compressor_ZSTD},
+			"b": {},
+		})
+		requested := expectBatchUpdateBlobsRecordingCompressor(client)
+
+		digestA := digest.MustNewDigest("a", remoteexecution.DigestFunction_MD5, hash, 5)
+		digestB := digest.MustNewDigest("b", remoteexecution.DigestFunction_MD5, hash, 5)
+
+		require.NoError(t, blobAccess.Put(ctx, digestB, chunk.NewChunk([]byte("Hello"))))
+		require.NoError(t, blobAccess.Put(ctx, digestA, chunk.NewChunk([]byte("Hello"))))
+
+		require.Equal(t, []remoteexecution.Compressor_Value{
+			remoteexecution.Compressor_IDENTITY,
+			remoteexecution.Compressor_ZSTD,
+		}, *requested)
+		require.Equal(t, 2, *capsCount)
+	})
+}
+
+// TestCSBlobAccessCompressionRejectedCapabilitiesNotCached verifies that
+// a GetCapabilities response that fails validation does not seed the
+// compressor cache. The rejected response's compressors must not leak
+// to subsequent operations for the same instance name.
+func TestCSBlobAccessCompressionRejectedCapabilitiesNotCached(t *testing.T) {
+	ctrl, ctx := gomock.WithContext(context.Background(), t)
+	client := mock.NewMockClientConnInterface(ctrl)
+	blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+	instanceName := util.Must(digest.NewInstanceName("a"))
+	blobDigest := digest.MustNewDigest("a", remoteexecution.DigestFunction_MD5, "8b1a9953c4611296a827abf8c47804d7", 5)
+
+	// First GetCapabilities: advertises ZSTD but lacks SplitBlobSupport,
+	// so the response is rejected with an Internal error.
+	first := client.EXPECT().Invoke(
+		ctx,
+		"/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+		gomock.Any(),
+		gomock.Any(),
+		gomock.Any(),
+	).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+		proto.Merge(reply.(proto.Message), &remoteexecution.ServerCapabilities{
+			CacheCapabilities: &remoteexecution.CacheCapabilities{
+				SupportedCompressors: []remoteexecution.Compressor_Value{remoteexecution.Compressor_ZSTD},
+			},
+		})
+		return nil
+	}).Times(1)
+
+	// Second GetCapabilities: a valid response. If the rejected first
+	// response had poisoned the cache, this second negotiation would not
+	// be issued at all (the cache would already be populated).
+	second := client.EXPECT().Invoke(
+		ctx,
+		"/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+		gomock.Any(),
+		gomock.Any(),
+		gomock.Any(),
+	).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+		proto.Merge(reply.(proto.Message), &remoteexecution.ServerCapabilities{
+			CacheCapabilities: &remoteexecution.CacheCapabilities{
+				DigestFunctions:      digest.SupportedDigestFunctions,
+				SupportedCompressors: []remoteexecution.Compressor_Value{remoteexecution.Compressor_ZSTD},
+				SplitBlobSupport:     true,
+				SpliceBlobSupport:    true,
+				RepMaxCdcParams: &remoteexecution.RepMaxCdcParams{
+					MinChunkSizeBytes: 256 << 10,
+					HorizonSizeBytes:  8 * 256 << 10,
+				},
+			},
+		})
+		return nil
+	}).Times(1)
+
+	gomock.InOrder(first, second)
+
+	// The rejected GetCapabilities must surface an error.
+	_, err := blobAccess.GetCapabilities(ctx, instanceName)
+	testutil.RequireEqualStatus(t, status.Error(codes.Internal, "Upstream server does not support split blob requests"), err)
+
+	// The Get must re-negotiate (cache not poisoned) and, once valid
+	// capabilities are cached, request ZSTD.
+	client.EXPECT().Invoke(
+		ctx,
+		"/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+		testutil.EqProto(t, &remoteexecution.BatchReadBlobsRequest{
+			InstanceName:          "a",
+			Digests:               []*remoteexecution.Digest{blobDigest.GetProto()},
+			AcceptableCompressors: []remoteexecution.Compressor_Value{remoteexecution.Compressor_ZSTD},
+			DigestFunction:        remoteexecution.DigestFunction_MD5,
+		}),
+		gomock.Any(),
+		gomock.Any(),
+	).DoAndReturn(func(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+		resp := reply.(*remoteexecution.BatchReadBlobsResponse)
+		resp.Responses = []*remoteexecution.BatchReadBlobsResponse_Response{
+			{
+				Digest:     blobDigest.GetProto(),
+				Data:       []byte("Hello"),
+				Status:     status.New(codes.OK, "").Proto(),
+				Compressor: remoteexecution.Compressor_IDENTITY,
+			},
+		}
+		return nil
+	})
+
+	_, err = blobAccess.Get(ctx, blobDigest)
+	require.NoError(t, err)
+}

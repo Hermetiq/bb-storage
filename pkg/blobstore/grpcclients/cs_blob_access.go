@@ -3,7 +3,7 @@ package grpcclients
 import (
 	"context"
 	"slices"
-	"sync/atomic"
+	"sync"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
@@ -22,8 +22,12 @@ type csBlobAccess struct {
 	blobstore.NonPrefetchingBlobAccess
 	contentAddressableStorageClient remoteexecution.ContentAddressableStorageClient
 	capabilitiesClient              remoteexecution.CapabilitiesClient
-	supportedCompressors            atomic.Pointer[[]remoteexecution.Compressor_Value]
-	preferCompression               bool
+	// supportedCompressors caches the compressors the upstream server
+	// advertised per instance name. REv2 returns CacheCapabilities scoped
+	// to the instance name in the GetCapabilities request, so capabilities
+	// must be negotiated and cached independently for each instance name.
+	supportedCompressors sync.Map // digest.InstanceName -> []remoteexecution.Compressor_Value
+	preferCompression    bool
 }
 
 // NewCSBlobAccess creates a BlobAccess handle that relays any requests
@@ -43,23 +47,37 @@ func NewCSBlobAccess(client grpc.ClientConnInterface, preferCompression bool) bl
 }
 
 // shouldUseZSTDCompression checks if ZSTD compression should be used.
-// It ensures GetCapabilities has been called to negotiate compression support.
+// It ensures GetCapabilities has been called to negotiate compression
+// support for the instance name associated with the digest.
 func (ba *csBlobAccess) shouldUseZSTDCompression(ctx context.Context, digest digest.Digest) (bool, error) {
 	if !ba.preferCompression {
 		return false, nil
 	}
 
-	supportedCompressors := ba.supportedCompressors.Load()
-	if supportedCompressors == nil {
-		// Call GetCapabilities to check server support. GetCapabilities
-		// will populate the supported compressors atomic.
-		if _, err := ba.GetCapabilities(ctx, digest.GetDigestFunction().GetInstanceName()); err != nil {
-			return false, err
-		}
-		supportedCompressors = ba.supportedCompressors.Load()
+	instanceName := digest.GetDigestFunction().GetInstanceName()
+	if compressors, ok := ba.loadSupportedCompressors(instanceName); ok {
+		return slices.Contains(compressors, remoteexecution.Compressor_ZSTD), nil
 	}
 
-	return slices.Contains(*supportedCompressors, remoteexecution.Compressor_ZSTD), nil
+	// Call GetCapabilities to check server support. GetCapabilities
+	// populates the supported compressors cache for this instance name
+	// once the response has been validated.
+	if _, err := ba.GetCapabilities(ctx, instanceName); err != nil {
+		return false, err
+	}
+
+	compressors, _ := ba.loadSupportedCompressors(instanceName)
+	return slices.Contains(compressors, remoteexecution.Compressor_ZSTD), nil
+}
+
+// loadSupportedCompressors returns the cached compressors for instanceName.
+// The ok result is false when no capabilities have been cached yet.
+func (ba *csBlobAccess) loadSupportedCompressors(instanceName digest.InstanceName) ([]remoteexecution.Compressor_Value, bool) {
+	v, ok := ba.supportedCompressors.Load(instanceName)
+	if !ok {
+		return nil, false
+	}
+	return v.([]remoteexecution.Compressor_Value), true
 }
 
 func (ba *csBlobAccess) Get(ctx context.Context, digest digest.Digest) (*chunk.Chunk, error) {
@@ -218,9 +236,6 @@ func (ba *csBlobAccess) GetCapabilities(ctx context.Context, instanceName digest
 
 	cacheCapabilities := serverCapabilities.CacheCapabilities
 
-	// Store supported compressors for compression negotiation.
-	ba.supportedCompressors.Store(&cacheCapabilities.SupportedCompressors)
-
 	if !cacheCapabilities.SplitBlobSupport {
 		return nil, status.Errorf(codes.Internal, "Upstream server does not support split blob requests")
 	}
@@ -231,6 +246,12 @@ func (ba *csBlobAccess) GetCapabilities(ctx context.Context, instanceName digest
 	if repMaxCdcParams == nil {
 		return nil, status.Errorf(codes.Internal, "Upstream server does not support RepMaxCDC")
 	}
+
+	// Store supported compressors for compression negotiation, keyed by
+	// instance name. This must only happen after the response has been
+	// validated, so a rejected capabilities response cannot poison the
+	// cache and leak its compressors to other instance names.
+	ba.supportedCompressors.Store(instanceName, slices.Clone(cacheCapabilities.SupportedCompressors))
 
 	// Only return fields that pertain to the Content Addressable
 	// Storage. Don't set 'max_batch_total_size_bytes', as we don't
