@@ -41,11 +41,12 @@ func run(command string, arguments ...string) error {
 // can distinguish benign LVM2 conditions (such as a logical volume
 // already existing) from real failures. LVM2 uses the same exit code 5
 // (ECMD_FAILED) for every runtime failure, so the stderr message is the
-// only way to tell them apart. stderr is still streamed to the parent
-// process for observability.
+// only way to tell them apart. This requires that messages aren't
+// translated. stderr is still streamed to the parent process for
+// observability.
 func runCapture(command string, arguments ...string) ([]byte, error) {
 	cmd := exec.Command(command, arguments...)
-	cmd.Env = append(cmd.Environ(), "DM_DISABLE_UDEV=y")
+	cmd.Env = append(cmd.Environ(), "DM_DISABLE_UDEV=y", "LC_ALL=C")
 	cmd.Stdout = os.Stdout
 	var stderr bytes.Buffer
 	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
@@ -55,13 +56,14 @@ func runCapture(command string, arguments ...string) ([]byte, error) {
 
 // isVolumeGroupMissingError reports whether err is the benign "volume
 // group not found" condition that means the volume group still has to
-// be created.
-func isVolumeGroupMissingError(err error, stderr []byte) bool {
+// be created. Messages about other objects that can't be found, such as
+// physical volumes, indicate an actual failure.
+func isVolumeGroupMissingError(err error, stderr []byte, volumeGroupName string) bool {
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
 		return false
 	}
-	return strings.Contains(string(stderr), "not found")
+	return strings.Contains(string(stderr), fmt.Sprintf("Volume group %#v not found", volumeGroupName))
 }
 
 // isLogicalVolumeAlreadyExistsError reports whether err is the benign
@@ -104,7 +106,7 @@ func main() {
 	// Create the volume group if needed.
 	volumeGroupName := "ephemeral"
 	if stderr, err := runCapture("vgs", volumeGroupName); err != nil {
-		if !isVolumeGroupMissingError(err, stderr) {
+		if !isVolumeGroupMissingError(err, stderr, volumeGroupName) {
 			log.Fatalf("Failed to determine existence of volume group %#v: %s", volumeGroupName, err)
 		}
 

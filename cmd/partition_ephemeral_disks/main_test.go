@@ -87,6 +87,12 @@ func TestIsVolumeGroupMissingError(t *testing.T) {
 			want: false,
 		},
 		{
+			name:   "exit code 5, physical volume not found (real failure, must be fatal)",
+			err:    exitError(t, 5),
+			stderr: []byte("  Device /dev/nvme0n1 not found.\n"),
+			want:   false,
+		},
+		{
 			name:   "exit code 5, LV already exists (real failure for vgs, must be fatal)",
 			err:    exitError(t, 5),
 			stderr: []byte(`  Logical Volume "p1" already exists in volume group "ephemeral"` + "\n"),
@@ -100,7 +106,7 @@ func TestIsVolumeGroupMissingError(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isVolumeGroupMissingError(tt.err, tt.stderr); got != tt.want {
+			if got := isVolumeGroupMissingError(tt.err, tt.stderr, "ephemeral"); got != tt.want {
 				t.Fatalf("isVolumeGroupMissingError(%v, %q) = %v; want %v", tt.err, string(tt.stderr), got, tt.want)
 			}
 		})
@@ -240,7 +246,7 @@ func TestRunCapture(t *testing.T) {
 		}
 		// A missing-binary error must be fatal: neither discriminator
 		// may treat it as benign.
-		if isVolumeGroupMissingError(err, nil) {
+		if isVolumeGroupMissingError(err, nil, "ephemeral") {
 			t.Fatal("a non-ExitError must not pass isVolumeGroupMissingError")
 		}
 		if isLogicalVolumeAlreadyExistsError(err, nil) {
@@ -268,7 +274,7 @@ func TestRegressionMissingPVNotTreatedAsAlreadyExists(t *testing.T) {
 		t.Fatal("missing-PV lvcreate failure (exit 5) must NOT be classified as 'already exists'; " +
 			"the original bug caused the tool to silently swallow this and exit 0 with no LVs created")
 	}
-	if isVolumeGroupMissingError(err, missingPVStderr) {
+	if isVolumeGroupMissingError(err, missingPVStderr, "ephemeral") {
 		t.Fatal("missing-PV vgs/lvs failure (exit 5) must NOT be classified as 'volume group missing'; " +
 			"the original bug caused the tool to repeatedly try to recreate an existing-but-broken VG")
 	}
