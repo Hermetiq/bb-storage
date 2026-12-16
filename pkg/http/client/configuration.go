@@ -27,11 +27,13 @@ func NewRoundTripperFromConfiguration(configuration *pb.Configuration) (http.Rou
 	}
 	switch proxy := configuration.GetProxy().(type) {
 	case *pb.Configuration_ProxyUrl:
-		parsedProxyURL, err := url.Parse(proxy.ProxyUrl)
-		if err != nil {
-			return nil, util.StatusWrap(err, "Failed to parse proxy URL")
+		if proxy.ProxyUrl != "" {
+			parsedProxyURL, err := url.Parse(proxy.ProxyUrl)
+			if err != nil {
+				return nil, util.StatusWrap(err, "Failed to parse proxy URL")
+			}
+			defaultTransport.Proxy = http.ProxyURL(parsedProxyURL)
 		}
-		defaultTransport.Proxy = http.ProxyURL(parsedProxyURL)
 	case *pb.Configuration_ProxyFromEnvironment:
 		defaultTransport.Proxy = http.ProxyFromEnvironment
 	}
