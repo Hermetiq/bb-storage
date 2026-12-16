@@ -128,6 +128,37 @@ func TestExpressionWithFiles(t *testing.T) {
 		})
 	})
 
+	t.Run("TrimsFileWhitespace", func(t *testing.T) {
+		program.RunLocal(context.Background(), func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
+			trimmedFile := filepath.Join(t.TempDir(), "token_with_newline.txt")
+			require.NoError(t, os.WriteFile(trimmedFile, []byte("\n\nBearer secret123\r\n\n"), 0o644))
+
+			ticker := mock.NewMockTicker(ctrl)
+			clock.EXPECT().NewTicker(60*time.Second).Return(ticker, nil)
+			ticker.EXPECT().Stop()
+
+			expr, err := jmespath.NewExpressionFromConfiguration(
+				&pb.Expression{
+					Expression: "files.token",
+					Files: []*pb.File{
+						{
+							Key:  "token",
+							Path: trimmedFile,
+						},
+					},
+				},
+				dependenciesGroup,
+				clock,
+			)
+			require.NoError(t, err)
+
+			result, err := expr.Search(map[string]any{})
+			require.NoError(t, err)
+			require.Equal(t, "Bearer secret123", result)
+			return nil
+		})
+	})
+
 	t.Run("FileReload", func(t *testing.T) {
 		program.RunLocal(context.Background(), func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
 			ticker := mock.NewMockTicker(ctrl)
