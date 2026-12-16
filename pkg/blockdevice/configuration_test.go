@@ -1,6 +1,7 @@
 package blockdevice_test
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -110,4 +111,61 @@ func TestNewBlockDeviceFromFileRoundedSizeOverflow(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, "existing data", string(data))
+}
+
+// TestNewBlockDeviceFromConfigurationFileZeroSize ensures that a
+// size_bytes of zero is rejected at validation with an explicit,
+// actionable error, instead of failing later at mmap(2) with a
+// confusing "invalid argument" errno. A zero-length mapping is
+// rejected by mmap(2) with EINVAL on Linux, FreeBSD and macOS.
+func TestNewBlockDeviceFromConfigurationFileZeroSize(t *testing.T) {
+	cfg := &pb.Configuration{
+		Source: &pb.Configuration_File{
+			File: &pb.FileConfiguration{
+				Path:      filepath.Join(t.TempDir(), "blockdevice"),
+				SizeBytes: 0,
+			},
+		},
+	}
+
+	_, _, _, err := blockdevice.NewBlockDeviceFromConfiguration(cfg, false)
+	require.Error(t, err)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "cannot be memory mapped")
+}
+
+// TestNewBlockDeviceFromFileZeroSize ensures that a direct call to
+// NewBlockDeviceFromFile with a zero size is rejected with a clear
+// FailedPrecondition error, rather than reaching mmap(2) and failing
+// with EINVAL.
+func TestNewBlockDeviceFromFileZeroSize(t *testing.T) {
+	blockDevicePath := filepath.Join(t.TempDir(), "blockdevice")
+
+	_, _, _, err := blockdevice.NewBlockDeviceFromFile(blockDevicePath, 0, true)
+	require.Error(t, err)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "not positive")
+}
+
+// TestNewBlockDeviceFromFileZeroSizePreservesExistingFile verifies that
+// rejecting a zero size in NewBlockDeviceFromFile happens before any
+// Ftruncate call, so the contents of an existing file are preserved and
+// are not truncated to zero. This guards against data loss on the
+// failing startup path for both the zeroInitialize and
+// non-zeroInitialize cases.
+func TestNewBlockDeviceFromFileZeroSizePreservesExistingFile(t *testing.T) {
+	for _, zeroInitialize := range []bool{false, true} {
+		t.Run(fmt.Sprintf("zeroInitialize=%v", zeroInitialize), func(t *testing.T) {
+			blockDevicePath := filepath.Join(t.TempDir(), "blockdevice")
+			require.NoError(t, os.WriteFile(blockDevicePath, []byte("existing data"), 0o600))
+
+			_, _, _, err := blockdevice.NewBlockDeviceFromFile(blockDevicePath, 0, zeroInitialize)
+			require.Error(t, err)
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+			data, err := os.ReadFile(blockDevicePath)
+			require.NoError(t, err)
+			require.Equal(t, "existing data", string(data))
+		})
+	}
 }
