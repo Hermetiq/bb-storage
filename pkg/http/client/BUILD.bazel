@@ -8,6 +8,7 @@ go_library(
         "metrics_round_tripper.go",
         "oauth2_adding_round_tripper.go",
         "oauth2_token_source.go",
+        "redirect.go",
     ],
     importpath = "github.com/buildbarn/bb-storage/pkg/http/client",
     visibility = ["//visibility:public"],
@@ -25,11 +26,18 @@ go_library(
 
 go_test(
     name = "client_test",
-    srcs = ["configuration_test.go"],
+    srcs = [
+        "configuration_test.go",
+        "header_adding_round_tripper_test.go",
+        "oauth2_adding_round_tripper_test.go",
+    ],
     deps = [
         ":client",
+        "//internal/mock",
         "//pkg/proto/configuration/http/client",
         "@com_github_stretchr_testify//require",
         "@org_golang_google_protobuf//encoding/protojson",
+        "@org_golang_x_oauth2//:oauth2",
+        "@org_uber_go_mock//gomock",
     ],
 )

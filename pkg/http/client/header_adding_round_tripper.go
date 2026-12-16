@@ -23,7 +23,15 @@ func NewHeaderAddingRoundTripper(base http.RoundTripper, headerValues []*pb.Conf
 func (rt *headerAddingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	newReq := *req
 	newReq.Header = req.Header.Clone()
+	// This runs below http.Client, so headers added here escape
+	// http.Client's own rule on what may follow a redirect. Apply that
+	// rule ourselves by withholding sensitive headers once the redirect
+	// chain has crossed to a different domain.
+	offDomain := leftOriginDomain(req)
 	for _, headerValues := range rt.headerValues {
+		if offDomain && sensitiveHeaders[http.CanonicalHeaderKey(headerValues.Header)] {
+			continue
+		}
 		for _, value := range headerValues.Values {
 			newReq.Header.Add(headerValues.Header, value)
 		}
