@@ -3,6 +3,7 @@ package grpcclients_test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -691,6 +692,31 @@ func TestCSBlobAccessCompressionPerInstanceName(t *testing.T) {
 			remoteexecution.Compressor_ZSTD,
 		}, *requested)
 		require.Equal(t, 1, *capsCount, "cached capabilities must not be re-negotiated")
+	})
+
+	t.Run("ManyInstanceNames", func(t *testing.T) {
+		// Instance names are chosen by clients. Only a limited
+		// number of them should be remembered.
+		ctrl, ctx := gomock.WithContext(context.Background(), t)
+		client := mock.NewMockClientConnInterface(ctrl)
+		blobAccess := grpcclients.NewCSBlobAccess(client, true)
+
+		capsCount := expectGetCapabilitiesPerInstance(client, nil)
+		expectBatchReadBlobsRecordingCompressor(client)
+
+		for i := range 1001 {
+			_, err := blobAccess.Get(ctx, digest.MustNewDigest(strconv.Itoa(i), remoteexecution.DigestFunction_MD5, hash, 5))
+			require.NoError(t, err)
+		}
+		require.Equal(t, 1001, *capsCount)
+
+		// The last one is still known, but the first one isn't.
+		_, err := blobAccess.Get(ctx, digest.MustNewDigest("1000", remoteexecution.DigestFunction_MD5, hash, 5))
+		require.NoError(t, err)
+		require.Equal(t, 1001, *capsCount)
+		_, err = blobAccess.Get(ctx, digest.MustNewDigest("0", remoteexecution.DigestFunction_MD5, hash, 5))
+		require.NoError(t, err)
+		require.Equal(t, 1002, *capsCount)
 	})
 }
 
