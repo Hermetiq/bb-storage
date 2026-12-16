@@ -1,12 +1,17 @@
 package client_test
 
 import (
+	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/buildbarn/bb-storage/internal/mock"
 	http_client "github.com/buildbarn/bb-storage/pkg/http/client"
 	"github.com/stretchr/testify/require"
 
+	"go.uber.org/mock/gomock"
 	"golang.org/x/oauth2"
 )
 
@@ -23,6 +28,22 @@ func newBearerTransport(base http.RoundTripper) http.RoundTripper {
 			TokenType:   "Bearer",
 		}),
 	)
+}
+
+type failingTokenSource struct{}
+
+func (failingTokenSource) Token() (*oauth2.Token, error) {
+	return nil, errors.New("no token available")
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (r *closeRecorder) Close() error {
+	r.closed = true
+	return nil
 }
 
 func TestOAuth2AddingRoundTripper(t *testing.T) {
@@ -65,6 +86,21 @@ func TestOAuth2AddingRoundTripper(t *testing.T) {
 			{url: "https://attacker.example.net/leak", location: "https://idp.example.com/token/v2"},
 			{url: "https://idp.example.com/token/v2"},
 		}))
+	})
+
+	t.Run("TokenFailureClosesBody", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		roundTripper := http_client.NewOAuth2AddingRoundTripperWithSource(
+			mock.NewMockRoundTripper(ctrl),
+			failingTokenSource{},
+		)
+		body := &closeRecorder{Reader: strings.NewReader("Hello")}
+		request, err := http.NewRequest(http.MethodPost, "https://idp.example.com/token", body)
+		require.NoError(t, err)
+
+		_, err = roundTripper.RoundTrip(request)
+		require.EqualError(t, err, "no token available")
+		require.True(t, body.closed)
 	})
 
 	// A sibling subdomain is not a subdomain of the origin, so the

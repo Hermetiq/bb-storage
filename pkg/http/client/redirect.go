@@ -21,6 +21,21 @@ var sensitiveHeaders = map[string]bool{
 	"Proxy-Authenticate":  true,
 }
 
+// isDomainOrSubdomain reports whether sub is equal to parent, or a
+// subdomain of it. It is identical to the function of the same name in
+// net/http.
+func isDomainOrSubdomain(sub, parent string) bool {
+	if sub == parent {
+		return true
+	}
+	// Don't match the zone of an IPv6 address. For example,
+	// "::1%.www.example.com" is not a subdomain of "www.example.com".
+	if strings.ContainsAny(sub, ":%") {
+		return false
+	}
+	return strings.HasSuffix(sub, "."+parent)
+}
+
 // leftOriginDomain reports whether the redirect chain that produced req
 // has crossed from the original request's host to a different domain.
 //
@@ -54,8 +69,7 @@ func leftOriginDomain(req *http.Request) bool {
 	}
 	originHost := strings.ToLower(origin.URL.Hostname())
 	for hop := req; hop != origin; hop = hop.Response.Request {
-		host := strings.ToLower(hop.URL.Hostname())
-		if host != originHost && !strings.HasSuffix(host, "."+originHost) {
+		if !isDomainOrSubdomain(strings.ToLower(hop.URL.Hostname()), originHost) {
 			return true
 		}
 	}

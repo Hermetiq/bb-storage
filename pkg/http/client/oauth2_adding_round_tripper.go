@@ -48,18 +48,24 @@ func NewOAuth2AddingRoundTripperWithSource(base http.RoundTripper, source oauth2
 }
 
 func (rt *oauth2AddingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	token, err := rt.source.Token()
-	if err != nil {
-		return nil, err
-	}
-	newReq := *req
-	newReq.Header = req.Header.Clone()
 	// This runs below http.Client, so the Authorization header set by
 	// SetAuthHeader would escape net/http's redirect-scoping. Withhold
 	// it once the redirect chain has crossed to a different domain,
 	// matching net/http's shouldCopyHeaderOnRedirect.
-	if !leftOriginDomain(req) {
-		token.SetAuthHeader(&newReq)
+	if leftOriginDomain(req) {
+		return rt.base.RoundTrip(req)
 	}
+
+	token, err := rt.source.Token()
+	if err != nil {
+		// RoundTrip() must always close the body.
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, err
+	}
+	newReq := *req
+	newReq.Header = req.Header.Clone()
+	token.SetAuthHeader(&newReq)
 	return rt.base.RoundTrip(&newReq)
 }

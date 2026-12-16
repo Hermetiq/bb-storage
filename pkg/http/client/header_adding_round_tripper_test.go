@@ -126,6 +126,14 @@ func TestHeaderAddingRoundTripper(t *testing.T) {
 		}))
 	})
 
+	// The zone of an IPv6 address may look like a subdomain.
+	t.Run("IPv6ZoneRedirect", func(t *testing.T) {
+		require.Equal(t, []string{testCredential, ""}, runChain(t, wrap(authorization), "Authorization", []hop{
+			{url: "https://example.com/package.tar", location: "https://[::1%25.example.com]/blob"},
+			{url: "https://[::1%25.example.com]/blob"},
+		}))
+	})
+
 	// net/http decides once and stays decided, so returning to the
 	// origin host does not bring the credential back.
 	t.Run("ReturnToOriginAfterCrossHostRedirect", func(t *testing.T) {
