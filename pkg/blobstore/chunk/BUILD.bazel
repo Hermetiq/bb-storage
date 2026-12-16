@@ -34,7 +34,6 @@ go_test(
     ],
     deps = [
         ":chunk",
-        "//pkg/cas/reader",
         "//pkg/digest",
         "//pkg/testutil",
         "//pkg/util",
