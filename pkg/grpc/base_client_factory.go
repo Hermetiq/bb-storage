@@ -96,10 +96,17 @@ func (cf baseClientFactory) NewClientFromConfiguration(config *configuration.Cli
 	streamInterceptors := cf.streamInterceptors
 
 	// Optional: Tracing attributes.
+	//
+	// otelgrpc's client stats handler (added in
+	// pkg/global/apply_configuration.go) only creates the client span
+	// inside the invoker, i.e. after the interceptor chain has run. A
+	// client interceptor therefore cannot observe the span. Instead,
+	// register a stats.Handler that runs after otelgrpc's handler (grpc
+	// combines stats handlers in registration order), so the client span
+	// is already present when attributes are extracted.
 	if tracing := config.Tracing; len(tracing) > 0 {
 		extractor := NewProtoTraceAttributesExtractor(tracing, util.DefaultErrorLogger)
-		unaryInterceptors = append(unaryInterceptors, extractor.InterceptUnaryClient)
-		streamInterceptors = append(streamInterceptors, extractor.InterceptStreamClient)
+		dialOptions = append(dialOptions, grpc.WithStatsHandler(extractor.NewClientStatsHandler()))
 	}
 
 	// Optional: TLS.

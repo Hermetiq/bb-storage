@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -21,10 +22,25 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// ProtoTraceAttributesExtractor is a gRPC client and server interceptor
-// that can be used to attach attributes to the trace spans created by
-// the OpenTelemetry gRPC interceptors ("otelgrpc"), whose values are
-// based on RPC request and response payloads.
+// ProtoTraceAttributesExtractor can be used to attach attributes to the
+// trace spans created by OpenTelemetry's gRPC instrumentation
+// ("otelgrpc"), whose values are based on RPC request and response
+// payloads.
+//
+// On the server side it is used as a pair of gRPC server interceptors
+// (InterceptUnaryServer and InterceptStreamServer). otelgrpc's server
+// stats handler creates the server span and tags the context before the
+// server interceptor chain runs, so server interceptors see that span in
+// the context as expected.
+//
+// On the client side otelgrpc's client stats handler only creates the
+// client span inside the RPC invoker, i.e. after the client interceptor
+// chain has completed, so a client interceptor cannot observe the span.
+// Client-side extraction is therefore performed by NewClientStatsHandler,
+// which returns a gRPC stats.Handler that must be registered on the
+// client connection in addition to (and after) otelgrpc.NewClientHandler,
+// so that the client span is already present in the context observed by
+// this handler's TagRPC/HandleRPC.
 type ProtoTraceAttributesExtractor struct {
 	methods map[string]*methodTraceAttributesExtractor
 }
@@ -54,56 +70,83 @@ func recordingSpanFromContext(ctx context.Context) trace.Span {
 	return nil
 }
 
-// InterceptUnaryClient is a gRPC unary client interceptor that attaches
-// attributes to trace spans created by the OpenTelemetry gRPC
-// unary client interceptor.
-func (pe *ProtoTraceAttributesExtractor) InterceptUnaryClient(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	me, ok := pe.methods[method]
-	if !ok {
-		return invoker(ctx, method, req, reply, cc, opts...)
+// NewClientStatsHandler returns a gRPC stats.Handler that extracts
+// attributes from the first request and response payloads of every
+// outgoing RPC and attaches them to the RPC's client span.
+//
+// It must be registered on the gRPC client connection in addition to
+// otelgrpc.NewClientHandler(), with otelgrpc's handler registered first.
+// grpc-go combines stats handlers in registration order, so otelgrpc's
+// TagRPC creates the client span before this handler's TagRPC/HandleRPC
+// observe the context. Registering a client interceptor instead does not
+// work: with otelgrpc's stats-handler model the client span is only
+// created inside the invoker, after the interceptor chain has run.
+func (pe *ProtoTraceAttributesExtractor) NewClientStatsHandler() stats.Handler {
+	return &clientTraceAttributesStatsHandler{extractor: pe}
+}
+
+// clientTraceAttributesStatsHandler is a gRPC stats.Handler that
+// extracts request and response payload attributes onto the otelgrpc
+// client span. It relies on otelgrpc's client handler running first, so
+// that the client span is already present in the context observed by
+// HandleRPC.
+type clientTraceAttributesStatsHandler struct {
+	extractor *ProtoTraceAttributesExtractor
+}
+
+var _ stats.Handler = (*clientTraceAttributesStatsHandler)(nil)
+
+type clientTraceRPCStateKeyType struct{}
+
+// clientTraceRPCState holds per-RPC state for
+// clientTraceAttributesStatsHandler. A fresh instance is attached to the
+// context in TagRPC for each RPC attempt. HandleRPC for a single RPC is
+// never invoked concurrently with itself, so its fields need no locking.
+type clientTraceRPCState struct {
+	method      *methodTraceAttributesExtractor
+	gotRequest  bool
+	gotResponse bool
+}
+
+func (h *clientTraceAttributesStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	if me, ok := h.extractor.methods[info.FullMethodName]; ok {
+		ctx = context.WithValue(ctx, clientTraceRPCStateKeyType{}, &clientTraceRPCState{method: me})
+	}
+	return ctx
+}
+
+func (*clientTraceAttributesStatsHandler) HandleRPC(ctx context.Context, rs stats.RPCStats) {
+	state, _ := ctx.Value(clientTraceRPCStateKeyType{}).(*clientTraceRPCState)
+	if state == nil {
+		return
 	}
 	span := recordingSpanFromContext(ctx)
 	if span == nil {
-		return invoker(ctx, method, req, reply, cc, opts...)
+		return
 	}
-	me.processRequest(span, req)
-	err := invoker(ctx, method, req, reply, cc, opts...)
-	if err == nil {
-		me.processResponse(span, reply)
+	switch rs := rs.(type) {
+	case *stats.OutPayload:
+		if !state.gotRequest {
+			state.gotRequest = true
+			state.method.processRequest(span, rs.Payload)
+		}
+	case *stats.InPayload:
+		if !state.gotResponse {
+			state.gotResponse = true
+			state.method.processResponse(span, rs.Payload)
+		}
 	}
-	return err
 }
 
-var _ grpc.UnaryClientInterceptor = (&ProtoTraceAttributesExtractor{}).InterceptUnaryClient
-
-// InterceptStreamClient is a gRPC stream client interceptor that
-// attaches attributes to trace spans created by the OpenTelemetry gRPC
-// stream client interceptor.
-func (pe *ProtoTraceAttributesExtractor) InterceptStreamClient(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	me, ok := pe.methods[method]
-	if !ok {
-		return streamer(ctx, desc, cc, method, opts...)
-	}
-	span := recordingSpanFromContext(ctx)
-	if span == nil {
-		return streamer(ctx, desc, cc, method, opts...)
-	}
-	clientStream, err := streamer(ctx, desc, cc, method, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return &attributeExtractingClientStream{
-		ClientStream: clientStream,
-		method:       me,
-		span:         span,
-	}, nil
+func (*clientTraceAttributesStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
 }
 
-var _ grpc.StreamClientInterceptor = (&ProtoTraceAttributesExtractor{}).InterceptStreamClient
+func (*clientTraceAttributesStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
 
 // InterceptUnaryServer is a gRPC unary server interceptor that attaches
-// attributes to trace spans created by the OpenTelemetry gRPC
-// unary server interceptor.
+// attributes to the server span created by otelgrpc's server stats
+// handler (otelgrpc.NewServerHandler).
 func (pe *ProtoTraceAttributesExtractor) InterceptUnaryServer(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 	me, ok := pe.methods[info.FullMethod]
 	if !ok {
@@ -124,8 +167,8 @@ func (pe *ProtoTraceAttributesExtractor) InterceptUnaryServer(ctx context.Contex
 var _ grpc.UnaryServerInterceptor = (&ProtoTraceAttributesExtractor{}).InterceptUnaryServer
 
 // InterceptStreamServer is a gRPC stream server interceptor that
-// attaches attributes to trace spans created by the OpenTelemetry gRPC
-// stream server interceptor.
+// attaches attributes to the server span created by otelgrpc's server
+// stats handler (otelgrpc.NewServerHandler).
 func (pe *ProtoTraceAttributesExtractor) InterceptStreamServer(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 	me, ok := pe.methods[info.FullMethod]
 	if !ok {
@@ -389,37 +432,6 @@ func newAttributeExtractor(descriptor protoreflect.MessageDescriptor, remainingF
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "Field %#v does not have a boolean, enumeration, floating point, integer, bytes or string type", fieldName)
 	}
-}
-
-// attributeExtractingClientStream is a decorator for grpc.ClientStream
-// that extracts trace span attributes from the first request and
-// response message in a streaming RPC.
-type attributeExtractingClientStream struct {
-	grpc.ClientStream
-	method           *methodTraceAttributesExtractor
-	span             trace.Span
-	gotFirstRequest  bool
-	gotFirstResponse bool
-}
-
-func (cs *attributeExtractingClientStream) SendMsg(m interface{}) error {
-	if !cs.gotFirstRequest {
-		cs.gotFirstRequest = true
-		cs.method.processRequest(cs.span, m)
-	}
-	return cs.ClientStream.SendMsg(m)
-}
-
-func (cs *attributeExtractingClientStream) RecvMsg(m interface{}) error {
-	if !cs.gotFirstResponse {
-		if err := cs.ClientStream.RecvMsg(m); err != nil {
-			return err
-		}
-		cs.gotFirstResponse = true
-		cs.method.processResponse(cs.span, m)
-		return nil
-	}
-	return cs.ClientStream.RecvMsg(m)
 }
 
 // attributeExtractingServerStream is a decorator for grpc.ServerStream
