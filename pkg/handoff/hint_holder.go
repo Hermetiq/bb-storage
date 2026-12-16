@@ -304,10 +304,15 @@ func (h *HintHolder) dropAll(t *hintTarget) int {
 	return n
 }
 
-// deliverBatch delivers a batch of hints to a target. It returns true
-// if the target didn't answer, in which case the hints it couldn't
-// try are held again without counting an attempt.
-func (h *HintHolder) deliverBatch(ctx context.Context, t *hintTarget, batch []hintKey) bool {
+// deliverBatch delivers a batch of hints to a target. It returns two
+// flags:
+//   - targetDown is true if the target didn't answer (an infrastructure
+//     error), in which case the hints it couldn't try are held again
+//     without counting an attempt.
+//   - anyFailed is true if at least one hint failed a delivery attempt
+//     (a non-infrastructure error), in which case it was counted (or
+//     dropped once it reaches MaximumDeliveryAttempts) and requeued.
+func (h *HintHolder) deliverBatch(ctx context.Context, t *hintTarget, batch []hintKey) (targetDown, anyFailed bool) {
 	// Group the hints by storage type, keeping their order.
 	var storageTypes []handoff_pb.StorageType
 	byStorageType := map[handoff_pb.StorageType][]hintKey{}
@@ -318,7 +323,6 @@ func (h *HintHolder) deliverBatch(ctx context.Context, t *hintTarget, batch []hi
 		byStorageType[key.storageType] = append(byStorageType[key.storageType], key)
 	}
 
-	targetDown := false
 	for i, storageType := range storageTypes {
 		keys := byStorageType[storageType]
 		store := h.stores[storageType]
@@ -335,11 +339,12 @@ func (h *HintHolder) deliverBatch(ctx context.Context, t *hintTarget, batch []hi
 				for _, laterStorageType := range storageTypes[i:] {
 					h.requeue(t, byStorageType[laterStorageType])
 				}
-				return ctx.Err() == nil
+				return ctx.Err() == nil, anyFailed
 			}
 			for _, key := range keys {
 				h.fail(t, key)
 			}
+			anyFailed = true
 			continue
 		}
 
@@ -379,11 +384,12 @@ func (h *HintHolder) deliverBatch(ctx context.Context, t *hintTarget, batch []hi
 					h.requeue(t, []hintKey{key})
 				default:
 					h.fail(t, key)
+					lock.Lock()
+					anyFailed = true
 					if util.IsInfrastructureError(err) {
-						lock.Lock()
 						targetDown = true
-						lock.Unlock()
 					}
+					lock.Unlock()
 				}
 			}()
 		}
@@ -392,14 +398,16 @@ func (h *HintHolder) deliverBatch(ctx context.Context, t *hintTarget, batch []hi
 			for _, laterStorageType := range storageTypes[i+1:] {
 				h.requeue(t, byStorageType[laterStorageType])
 			}
-			return false
+			return false, anyFailed
 		}
 	}
-	return targetDown
+	return targetDown, anyFailed
 }
 
 // deliverLoop delivers hints to one target until ctx is done, backing
-// off while the target doesn't answer.
+// off while the target doesn't answer, and after each delivery whose
+// attempts failed, so that a burst of transient errors can't exhaust
+// the attempt budget at once.
 func (h *HintHolder) deliverLoop(ctx context.Context, t *hintTarget) {
 	backoff := MinimumBackoff
 	for {
@@ -414,14 +422,27 @@ func (h *HintHolder) deliverLoop(ctx context.Context, t *hintTarget) {
 				continue
 			}
 		}
-		if !h.deliverBatch(ctx, t, batch) {
+		targetDown, anyFailed := h.deliverBatch(ctx, t, batch)
+		if !targetDown && !anyFailed {
+			// Made progress without failures. Take the next
+			// batch at once.
 			if ctx.Err() != nil {
 				return
 			}
 			backoff = MinimumBackoff
 			continue
 		}
-
+		if ctx.Err() != nil {
+			return
+		}
+		if anyFailed && !targetDown {
+			// Space retries of failed attempts out by a short,
+			// fixed delay, instead of retrying in a burst. The
+			// doubling backoff used while the target is down
+			// isn't applied here: the target answered, so the
+			// failure may be transient and clear quickly.
+			backoff = MinimumBackoff
+		}
 		timer, timerChannel := h.clock.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -493,7 +514,8 @@ func (h *HintHolder) Drain() {
 				if len(batch) == 0 {
 					return
 				}
-				if h.deliverBatch(ctx, t, batch) {
+				targetDown, _ := h.deliverBatch(ctx, t, batch)
+				if targetDown {
 					// The target doesn't answer. Give up
 					// on it at once.
 					n := h.dropAll(t)

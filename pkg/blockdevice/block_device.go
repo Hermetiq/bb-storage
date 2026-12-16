@@ -37,9 +37,11 @@ type BlockDevice interface {
 
 var _ BlockDevice = (*os.File)(nil)
 
-// A mapping's byte length must fit in a Go slice on this architecture.
+// A mapping's byte length must be positive and fit in a Go slice on this
+// architecture. A size of zero is rejected, as mmap(2) rejects zero-length
+// mappings with EINVAL on Linux, FreeBSD and macOS.
 func intFromInt64Size(sizeBytes int64) (int, error) {
-	if sizeBytes < 0 || sizeBytes > int64(math.MaxInt) {
+	if sizeBytes <= 0 || sizeBytes > int64(math.MaxInt) {
 		return 0, status.Errorf(codes.FailedPrecondition, "Size of %d bytes cannot be memory mapped on this platform", sizeBytes)
 	}
 	return int(sizeBytes), nil
@@ -47,8 +49,8 @@ func intFromInt64Size(sizeBytes int64) (int, error) {
 
 // Round the file size up to whole sectors without overflowing the mapping length.
 func roundedFileSize(minimumSizeBytes, sectorSizeBytes int) (int, error) {
-	if minimumSizeBytes < 0 {
-		return 0, status.Errorf(codes.FailedPrecondition, "Negative block device size: %d bytes", minimumSizeBytes)
+	if minimumSizeBytes <= 0 {
+		return 0, status.Errorf(codes.FailedPrecondition, "Block device size of %d bytes is not positive", minimumSizeBytes)
 	}
 	remainder := minimumSizeBytes % sectorSizeBytes
 	if remainder == 0 {

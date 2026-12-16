@@ -490,6 +490,115 @@ func TestReferenceExpandingBlobAccessGet(t *testing.T) {
 	})
 }
 
+func TestReferenceExpandingBlobAccessGetNoCASConfigured(t *testing.T) {
+	// Mirror the configuration in which reference_expanding is
+	// declared without a nested content_addressable_storage section.
+	// In that case cas.ReadInfo remains at its zero value, meaning all
+	// of its interface fields are nil. A reference whose medium is
+	// ContentAddressableStorage must not panic; it must return
+	// codes.Unimplemented. Other media must continue to work.
+	ctrl, ctx := gomock.WithContext(context.Background(), t)
+
+	indirectContentAddressableStorage := mock.NewMockBlobAccess[*icas.Reference](ctrl)
+	roundTripper := mock.NewMockRoundTripper(ctrl)
+	blobAccess := referenceexpanding.NewReferenceExpandingBlobAccess(
+		indirectContentAddressableStorage,
+		cas.ReadInfo{},
+		&http.Client{Transport: roundTripper},
+		nil,
+		nil,
+		100,
+	)
+
+	t.Run("CASMediumReturnsUnimplemented", func(t *testing.T) {
+		// Previously this panicked with "runtime error: invalid
+		// memory address or nil pointer dereference" inside the
+		// CAS branch, terminating the process.
+		helloDigest := digest.MustNewDigest("foo", remoteexecution.DigestFunction_SHA256, "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969", 5)
+		indirectContentAddressableStorage.EXPECT().Get(ctx, helloDigest).Return(
+			&icas.Reference{
+				Medium: &icas.Reference_ContentAddressableStorage_{
+					ContentAddressableStorage: &icas.Reference_ContentAddressableStorage{
+						InstanceName:   "instance/name",
+						DigestFunction: remoteexecution.DigestFunction_SHA256,
+						BlobDigest: &remoteexecution.Digest{
+							Hash:      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
+							SizeBytes: 5,
+						},
+					},
+				},
+				Decompressor: remoteexecution.Compressor_IDENTITY,
+			},
+			nil,
+		)
+
+		_, err := blobAccess.Get(ctx, helloDigest)
+		testutil.RequireEqualStatus(t, status.Error(codes.Unimplemented, "No Content Addressable Storage configured"), err)
+	})
+
+	t.Run("CASMediumPartialReadReturnsUnimplemented", func(t *testing.T) {
+		// Even with a non-zero offset/size, the missing CAS is
+		// reported as the root cause rather than panicking.
+		helloDigest := digest.MustNewDigest("foo", remoteexecution.DigestFunction_SHA256, "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969", 5)
+		indirectContentAddressableStorage.EXPECT().Get(ctx, helloDigest).Return(
+			&icas.Reference{
+				Medium: &icas.Reference_ContentAddressableStorage_{
+					ContentAddressableStorage: &icas.Reference_ContentAddressableStorage{
+						InstanceName:   "instance/name",
+						DigestFunction: remoteexecution.DigestFunction_SHA256,
+						BlobDigest: &remoteexecution.Digest{
+							Hash:      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
+							SizeBytes: 5,
+						},
+					},
+				},
+				OffsetBytes:  1,
+				SizeBytes:    2,
+				Decompressor: remoteexecution.Compressor_IDENTITY,
+			},
+			nil,
+		)
+
+		_, err := blobAccess.Get(ctx, helloDigest)
+		testutil.RequireEqualStatus(t, status.Error(codes.Unimplemented, "No Content Addressable Storage configured"), err)
+	})
+
+	t.Run("HTTPMediumStillWorks", func(t *testing.T) {
+		// Omitting the nested CAS must not break references that
+		// use other media, as reference_expanding may legitimately
+		// be used for HTTP/S3/GCS references only.
+		helloDigest := digest.MustNewDigest("foo", remoteexecution.DigestFunction_MD5, "8b1a9953c4611296a827abf8c47804d7", 5)
+		indirectContentAddressableStorage.EXPECT().Get(ctx, helloDigest).Return(
+			&icas.Reference{
+				Medium: &icas.Reference_HttpUrl{
+					HttpUrl: "http://example.com/file.txt",
+				},
+				OffsetBytes: 100,
+				SizeBytes:   5,
+			},
+			nil,
+		)
+		body := io.NopCloser(bytes.NewReader([]byte("Hello")))
+		roundTripper.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(
+			func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, "GET", req.Method)
+				require.Equal(t, "http://example.com/file.txt", req.URL.String())
+				require.Equal(t, "bytes=100-104", req.Header.Get("Range"))
+				return &http.Response{
+					Status:     "206 Partial Content",
+					StatusCode: 206,
+					Body:       body,
+				}, nil
+			},
+		)
+
+		chunk, err := blobAccess.Get(ctx, helloDigest)
+		require.NoError(t, err)
+		data := chunk.GetBytes()
+		require.Equal(t, []byte("Hello"), data)
+	})
+}
+
 func TestReferenceExpandingBlobAccessPut(t *testing.T) {
 	ctrl, ctx := gomock.WithContext(context.Background(), t)
 
