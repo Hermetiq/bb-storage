@@ -2,6 +2,7 @@ package grpc_test
 
 import (
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -10,10 +11,13 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/program"
 	auth_pb "github.com/buildbarn/bb-storage/pkg/proto/auth"
 	configuration "github.com/buildbarn/bb-storage/pkg/proto/configuration/grpc"
+	jmespathpb "github.com/buildbarn/bb-storage/pkg/proto/configuration/jmespath"
 	"github.com/stretchr/testify/require"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 type blockingAuthenticationServer struct {
@@ -107,5 +111,108 @@ func TestNonGracefulStopWaitsForHandlers(t *testing.T) {
 		require.NoError(t, err)
 	case <-deadline:
 		t.Fatal("shutdown did not complete after the handler returned")
+	}
+}
+
+// peerCredentialsAuthenticationPolicy builds a peer credentials
+// authentication policy that uses a non-erroring JMESPath expression.
+func peerCredentialsAuthenticationPolicy() *configuration.AuthenticationPolicy {
+	return &configuration.AuthenticationPolicy{
+		Policy: &configuration.AuthenticationPolicy_PeerCredentialsJmespathExpression{
+			PeerCredentialsJmespathExpression: &jmespathpb.Expression{
+				Expression: `{"public": @}`,
+			},
+		},
+	}
+}
+
+// TestPeerCredentialsRejectsListenAddresses verifies that peer
+// credentials authentication is rejected at startup when
+// listen_addresses (TCP) is configured, instead of silently
+// authenticating remote TCP clients with synthetic UID/GID values.
+func TestPeerCredentialsRejectsListenAddresses(t *testing.T) {
+	err := bb_grpc.NewServersFromConfigurationAndServe(
+		[]*configuration.ServerConfiguration{{
+			ListenAddresses:      []string{"127.0.0.1:0"},
+			AuthenticationPolicy: peerCredentialsAuthenticationPolicy(),
+		}},
+		func(grpc.ServiceRegistrar) {},
+		nil, nil,
+	)
+	require.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+// TestPeerCredentialsRejectsTCPFileDescriptor verifies that peer
+// credentials authentication is rejected at startup when a
+// listen_file_descriptors entry refers to a TCP (non-UNIX) socket.
+func TestPeerCredentialsRejectsTCPFileDescriptor(t *testing.T) {
+	// Create a TCP listening socket and obtain a file descriptor for it.
+	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer tcpListener.Close()
+
+	tcpFile, err := tcpListener.(*net.TCPListener).File()
+	require.NoError(t, err)
+	fd := uint32(tcpFile.Fd())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = program.RunLocal(ctx, func(_ context.Context, siblings, _ program.Group) error {
+		return bb_grpc.NewServersFromConfigurationAndServe(
+			[]*configuration.ServerConfiguration{{
+				ListenFileDescriptors: []uint32{fd},
+				AuthenticationPolicy:  peerCredentialsAuthenticationPolicy(),
+			}},
+			func(grpc.ServiceRegistrar) {},
+			siblings, nil,
+		)
+	})
+	require.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+// TestPeerCredentialsAcceptsUnixFileDescriptor verifies that peer
+// credentials authentication is accepted at startup when a
+// listen_file_descriptors entry refers to a UNIX socket. This is a
+// regression test ensuring the socket-family validation only rejects
+// non-UNIX listeners.
+func TestPeerCredentialsAcceptsUnixFileDescriptor(t *testing.T) {
+	// Create a UNIX listening socket and obtain a file descriptor for it.
+	t.Chdir(t.TempDir())
+	unixListener, err := net.Listen("unix", "listen.sock")
+	require.NoError(t, err)
+	defer unixListener.Close()
+
+	unixFile, err := unixListener.(*net.UnixListener).File()
+	require.NoError(t, err)
+	defer unixFile.Close()
+	fd := uint32(unixFile.Fd())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- program.RunLocal(ctx, func(_ context.Context, siblings, _ program.Group) error {
+			err := bb_grpc.NewServersFromConfigurationAndServe(
+				[]*configuration.ServerConfiguration{{
+					ListenFileDescriptors: []uint32{fd},
+					AuthenticationPolicy:  peerCredentialsAuthenticationPolicy(),
+				}},
+				func(grpc.ServiceRegistrar) {},
+				siblings, nil,
+			)
+			close(ready)
+			return err
+		})
+	}()
+	deadline := time.After(10 * time.Second)
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("server exited during startup: %v", err)
+	case <-deadline:
+		t.Fatal("server did not start")
 	}
 }

@@ -41,3 +41,25 @@ func TestPeerTransportCredentials(t *testing.T) {
 	require.NoError(t, wrappedConn0.Close())
 	require.NoError(t, conn1.Close())
 }
+
+// TestPeerTransportCredentialsRejectsNonUnixSocket verifies that
+// ServerHandshake rejects connections that were not established over a
+// UNIX socket. On Linux, SO_PEERCRED succeeds on TCP sockets with
+// sentinel values instead of failing; the handshake must still reject
+// the connection.
+func TestPeerTransportCredentialsRejectsNonUnixSocket(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	serverConn, err := listener.Accept()
+	require.NoError(t, err)
+	defer serverConn.Close()
+
+	_, _, err = bb_grpc.PeerTransportCredentials.ServerHandshake(serverConn)
+	require.Error(t, err)
+}
