@@ -40,10 +40,10 @@ func (a *peerCredentialsAuthenticator) Authenticate(ctx context.Context) (*auth.
 	// Convert peer credentials to authentication metadata.
 	groups := make([]any, 0, len(authInfo.Groups))
 	for _, group := range authInfo.Groups {
-		groups = append(groups, group)
+		groups = append(groups, float64(group))
 	}
 	metadataRaw, err := a.metadataExtractor.Search(map[string]any{
-		"uid":    authInfo.UID,
+		"uid":    float64(authInfo.UID),
 		"groups": groups,
 	})
 	if err != nil {

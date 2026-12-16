@@ -123,6 +123,9 @@ func (ba *referenceExpandingBlobAccess) Get(ctx context.Context, blobDigest dige
 		}
 		r = gcsReader
 	case *icas.Reference_ContentAddressableStorage_:
+		if ba.readInfo.CDCParametersFetcher == nil {
+			return nil, status.Error(codes.Unimplemented, "No Content Addressable Storage configured")
+		}
 		if reference.OffsetBytes != 0 || reference.SizeBytes != 0 {
 			return nil, status.Error(codes.Unimplemented, "Partial reads are not supported by the Content Addressable Storage backend")
 		}

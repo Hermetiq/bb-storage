@@ -337,6 +337,12 @@ func TestHintHolderDropsAfterFailedDeliveries(t *testing.T) {
 	stop := s.run()
 	defer stop()
 	require.NoError(t, s.holder.AddHints("a", handoff_pb.StorageType_CHUNK, []digest.Digest{d}))
+	// Failed deliveries are now spaced by MinimumBackoff, so that a
+	// burst of transient errors doesn't exhaust the attempt budget at
+	// once. Fire the backoff timers between attempts; after
+	// MaximumDeliveryAttempts failed copies the hint is dropped.
+	s.clock.fireTimer(t, 1)
+	s.clock.fireTimer(t, 2)
 	require.Eventually(t, func() bool { return s.holder.CountHints("a") == 0 }, 5*time.Second, time.Millisecond)
 	// After MaximumDeliveryAttempts failed copies, the hint is dropped
 	// and counted once.
@@ -431,6 +437,30 @@ func (p *blockingPod) FindMissing(ctx context.Context, digests digest.Set) (dige
 	return digest.EmptySet, util.StatusFromContext(ctx)
 }
 
+// flakyPod is a memPod whose FindMissing() fails with failErr for the
+// first failCount calls, then behaves normally. It models a target
+// that answers but returns a transient, non-infrastructure error such
+// as DeadlineExceeded.
+type flakyPod struct {
+	*memPod
+	mu        sync.Mutex
+	failErr   error
+	failCount int
+	calls     int
+}
+
+func (p *flakyPod) FindMissing(ctx context.Context, digests digest.Set) (digest.Set, error) {
+	p.mu.Lock()
+	p.calls++
+	if p.calls <= p.failCount {
+		err := p.failErr
+		p.mu.Unlock()
+		return digest.EmptySet, err
+	}
+	p.mu.Unlock()
+	return p.memPod.FindMissing(ctx, digests)
+}
+
 func rebuildWithTarget(t *testing.T, s *holderSetup, key string, target blobstore.BlobAccess[[]byte]) *holderSetup {
 	targets := map[string]blobstore.BlobAccess[[]byte]{}
 	for k, pod := range s.peers {
@@ -446,4 +476,124 @@ func rebuildWithTarget(t *testing.T, s *holderSetup, key string, target blobstor
 		handoff.MaximumHints,
 	)
 	return s
+}
+
+// hintGauge reads the hints gauge of a target without signalling the
+// holder (CountHints would interrupt a backoff timer through t.asked),
+// so a test can observe the held count while the loop waits.
+func hintGauge(t *testing.T, target string) float64 {
+	return metricValue(t, "buildbarn_handoff_hints", "target", target)
+}
+
+// TestHintHolderBacksOffAfterTransientError verifies that a
+// non-infrastructure error from FilterMissing (such as
+// DeadlineExceeded) is retried after a backoff, instead of being
+// attempted back-to-back. The target fails twice and then recovers;
+// the hint must survive and be delivered, with a backoff timer created
+// after each failure.
+func TestHintHolderBacksOffAfterTransientError(t *testing.T) {
+	s := newHolderSetup(t, false, handoff.MaximumHints)
+	d := newTestDigest("transient")
+	s.local.store(d, []byte("value"))
+	// The target answers, but FindMissing returns a transient,
+	// non-infrastructure error for the first two calls, then recovers.
+	flaky := &flakyPod{
+		memPod:    s.peers["a"],
+		failErr:   status.Error(codes.DeadlineExceeded, "timeout"),
+		failCount: 2,
+	}
+	s = rebuildWithTarget(t, s, "a", flaky)
+
+	stop := s.run()
+	defer stop()
+	require.NoError(t, s.holder.AddHints("a", handoff_pb.StorageType_CHUNK, []digest.Digest{d}))
+
+	// The first attempt fails transiently. The holder must back off
+	// (creating a timer) rather than retrying at once, and must keep
+	// holding the hint.
+	require.Eventually(t, func() bool { return s.clock.timerCount() >= 1 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, 1.0, hintGauge(t, "a"))
+
+	// Fire the backoff; the second attempt fails the same way, so
+	// another backoff timer is created and the hint is still held.
+	s.clock.fireTimer(t, 1)
+	require.Eventually(t, func() bool { return s.clock.timerCount() >= 2 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, 1.0, hintGauge(t, "a"))
+
+	// The target has now recovered. The third attempt delivers the
+	// item.
+	s.clock.fireTimer(t, 2)
+	require.Eventually(t, func() bool { return hintGauge(t, "a") == 0 }, 5*time.Second, time.Millisecond)
+	require.True(t, s.peers["a"].has(d))
+}
+
+// TestHintHolderDropsAfterTransientFailures verifies that a persistent
+// transient error still leads to the hint being dropped after
+// MaximumDeliveryAttempts, but that each attempt is spaced by a
+// backoff timer rather than being exhausted in a burst. This checks
+// the batch-wide FilterMissing failure path with a non-infrastructure
+// error code.
+func TestHintHolderDropsAfterTransientFailures(t *testing.T) {
+	s := newHolderSetup(t, false, handoff.MaximumHints)
+	d := newTestDigest("persist-transient")
+	s.local.store(d, []byte("value"))
+	// FindMissing keeps returning a transient, non-infrastructure
+	// error and never recovers within the test.
+	flaky := &flakyPod{
+		memPod:    s.peers["a"],
+		failErr:   status.Error(codes.DeadlineExceeded, "timeout"),
+		failCount: 1000,
+	}
+	s = rebuildWithTarget(t, s, "a", flaky)
+
+	failedBefore := counterValue(t, "failed")
+	stop := s.run()
+	defer stop()
+	require.NoError(t, s.holder.AddHints("a", handoff_pb.StorageType_CHUNK, []digest.Digest{d}))
+
+	// Each failed attempt is followed by a backoff timer, instead of
+	// all three running back-to-back.
+	require.Eventually(t, func() bool { return s.clock.timerCount() >= 1 }, 5*time.Second, time.Millisecond)
+	s.clock.fireTimer(t, 1)
+	require.Eventually(t, func() bool { return s.clock.timerCount() >= 2 }, 5*time.Second, time.Millisecond)
+	s.clock.fireTimer(t, 2)
+	// After the third failed attempt the hint is dropped. A third
+	// timer is created as well, as a failure was counted.
+	require.Eventually(t, func() bool { return s.clock.timerCount() >= 3 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, 0.0, hintGauge(t, "a"))
+	require.Equal(t, failedBefore+1, counterValue(t, "failed"))
+	require.False(t, s.peers["a"].has(d))
+}
+
+// TestHintHolderInfrastructureErrorStillRequeuesWithoutCount verifies
+// that an infrastructure error (Unavailable) from FilterMissing still
+// requeues without counting an attempt and backs off, preserving the
+// pre-fix behavior for the "target didn't answer" path.
+func TestHintHolderInfrastructureErrorStillRequeuesWithoutCount(t *testing.T) {
+	s := newHolderSetup(t, false, handoff.MaximumHints)
+	d := newTestDigest("infra")
+	s.local.store(d, []byte("value"))
+	// The target is down, so FindMissing returns Unavailable, which is
+	// an infrastructure error.
+	s.peers["a"].setDown(true)
+
+	stop := s.run()
+	defer stop()
+	require.NoError(t, s.holder.AddHints("a", handoff_pb.StorageType_CHUNK, []digest.Digest{d}))
+
+	// The target doesn't answer, so the holder backs off without
+	// counting failed attempts. The hint stays held indefinitely.
+	failedBefore := counterValue(t, "failed")
+	for n := 1; n <= handoff.MaximumDeliveryAttempts+1; n++ {
+		require.Eventually(t, func() bool { return s.clock.timerCount() >= n }, 5*time.Second, time.Millisecond)
+		s.clock.fireTimer(t, n)
+	}
+	require.Equal(t, 1.0, hintGauge(t, "a"))
+	require.Equal(t, failedBefore, counterValue(t, "failed"))
+
+	// Once the target answers, asking for the count makes the holder
+	// try the target at once, instead of waiting out the backoff.
+	s.peers["a"].setDown(false)
+	require.Eventually(t, func() bool { return s.holder.CountHints("a") == 0 }, 5*time.Second, time.Millisecond)
+	require.True(t, s.peers["a"].has(d))
 }
