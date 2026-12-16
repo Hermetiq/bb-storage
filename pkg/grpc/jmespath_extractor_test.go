@@ -140,3 +140,39 @@ func TestNewJMESPathMetadataFileProvider(t *testing.T) {
 		return nil
 	})
 }
+
+func TestNewJMESPathMetadataFileProviderTrailingNewline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	program.RunLocal(ctx, func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
+		tempDir := t.TempDir()
+		filePath := filepath.Join(tempDir, "test-token")
+		require.NoError(t, os.WriteFile(filePath, []byte("token-value1\n"), 0o644))
+
+		expr, err := jmespath.NewExpressionFromConfiguration(
+			&jmespath_pb.Expression{
+				Expression: `{"authorization": [join('', ['Bearer ', files.token])]}`,
+				Files: []*jmespath_pb.File{
+					{
+						Key:  "token",
+						Path: filePath,
+					},
+				},
+			},
+			siblingsGroup,
+			clock.SystemClock,
+		)
+		require.NoError(t, err)
+		extractor, err := grpc.NewJMESPathMetadataExtractor(expr)
+		require.NoError(t, err)
+
+		headers, err := extractor(ctx)
+		require.NoError(t, err)
+		want := grpc.MetadataHeaderValues([]string{
+			"authorization", "Bearer token-value1",
+		})
+		require.Equal(t, want, headers)
+
+		cancel()
+		return nil
+	})
+}

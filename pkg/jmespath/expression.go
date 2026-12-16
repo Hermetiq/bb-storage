@@ -6,6 +6,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -183,5 +184,5 @@ func readFile(path string) (string, error) {
 	if err != nil {
 		return "", util.StatusWrapf(err, "Failed to read %q", path)
 	}
-	return string(content), nil
+	return strings.TrimSpace(string(content)), nil
 }
