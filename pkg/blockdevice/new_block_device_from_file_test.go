@@ -1,19 +1,26 @@
 package blockdevice_test
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
+	"syscall"
 	"testing"
 
 	"github.com/buildbarn/bb-storage/pkg/blockdevice"
-	"github.com/buildbarn/bb-storage/pkg/testutil"
 	"github.com/stretchr/testify/require"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
+
+func appendToFile(path, data string) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(data)
+	return errors.Join(err, f.Close())
+}
 
 func TestNewBlockDeviceFromFile(t *testing.T) {
 	blockDevicePath := filepath.Join(t.TempDir(), "blockdevice")
@@ -45,32 +52,37 @@ func TestNewBlockDeviceFromFile(t *testing.T) {
 
 	require.NoError(t, blockDevice.Sync())
 
-	// Truncating the file will cause future read access to the
-	// memory map underneath the BlockDevice to raise SIGBUS. This
-	// may also occur in case of actual I/O errors. These page
-	// faults should be caught properly.
-	//
-	// To be able to implement this, ReadAt() temporary enables the
-	// debug.SetPanicOnFault() option. Test that the original value
-	// of this option is restored upon completion.
+	// Reads should be limited to the size of the block device.
+	sizeBytes := int64(sectorSizeBytes) * sectorCount
+	n, err = blockDevice.ReadAt(b[:], sizeBytes-4)
+	require.Equal(t, 4, n)
+	require.Equal(t, io.EOF, err)
+	n, err = blockDevice.ReadAt(b[:], sizeBytes-16)
+	require.Equal(t, 16, n)
+	require.NoError(t, err)
+	n, err = blockDevice.ReadAt(b[:], sizeBytes+1)
+	require.Equal(t, 0, n)
+	require.Equal(t, io.EOF, err)
+	n, err = blockDevice.ReadAt(b[:], -1)
+	require.Equal(t, 0, n)
+	require.Equal(t, syscall.EINVAL, err)
 
 	if runtime.GOOS == "windows" {
-		// On Windows, we can't truncate files that are memory-mapped, so skip this
+		// Files that are memory mapped can't be truncated.
 		require.Error(t, os.Truncate(blockDevicePath, 0))
 	} else {
-		require.NoError(t, os.Truncate(blockDevicePath, 0))
+		// This should even be the case if the file is larger.
+		require.NoError(t, appendToFile(blockDevicePath, "World"))
+		n, err = blockDevice.ReadAt(b[:], sizeBytes-4)
+		require.Equal(t, 4, n)
+		require.Equal(t, io.EOF, err)
 
-		debug.SetPanicOnFault(false)
+		// Truncating the file should cause reads to fail, not
+		// the process to crash.
+		require.NoError(t, os.Truncate(blockDevicePath, 12342))
 		n, err = blockDevice.ReadAt(b[:], 12340)
-		require.False(t, debug.SetPanicOnFault(false))
-		require.Equal(t, 0, n)
-		testutil.RequireEqualStatus(t, status.Error(codes.Internal, "Page fault occurred while reading from memory map"), err)
-
-		debug.SetPanicOnFault(true)
-		n, err = blockDevice.ReadAt(b[:], 12340)
-		require.True(t, debug.SetPanicOnFault(false))
-		require.Equal(t, 0, n)
-		testutil.RequireEqualStatus(t, status.Error(codes.Internal, "Page fault occurred while reading from memory map"), err)
+		require.Equal(t, 2, n)
+		require.Equal(t, io.EOF, err)
 	}
 
 	require.NoError(t, blockDevice.Close())

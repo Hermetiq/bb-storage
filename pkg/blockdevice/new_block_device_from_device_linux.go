@@ -11,9 +11,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// NewBlockDeviceFromDevice maps the entire contents of a block device
-// into the address space of the current process. Access to the memory
-// map is provided in the form of an io.ReaderAt/io.WriterAt.
+// NewBlockDeviceFromDevice creates a BlockDevice that is backed by a
+// device node.
 //
 // The sector size of the block device and the total number of sectors
 // are also returned. It may be assumed that these remain constant over
@@ -39,15 +38,12 @@ func NewBlockDeviceFromDevice(path string) (BlockDevice, int, int64, error) {
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to obtain size of device node %#v", path)
 	}
 
-	sizeBytes, err := intFromInt64Size(deviceSizeBytes)
-	if err != nil {
+	if _, err := intFromInt64Size(deviceSizeBytes); err != nil {
 		unix.Close(fd)
-		return nil, 0, 0, util.StatusWrapf(err, "Failed to memory map device node %#v", path)
+		return nil, 0, 0, util.StatusWrapf(err, "Failed to use size of device node %#v", path)
 	}
-	bd, err := newMemoryMappedBlockDevice(fd, sizeBytes)
-	if err != nil {
-		unix.Close(fd)
-		return nil, 0, 0, err
-	}
-	return bd, int(sectorSizeBytes), deviceSizeBytes / int64(sectorSizeBytes), nil
+	return &fileDescriptorBlockDevice{
+		fd:        fd,
+		sizeBytes: deviceSizeBytes,
+	}, int(sectorSizeBytes), deviceSizeBytes / int64(sectorSizeBytes), nil
 }
