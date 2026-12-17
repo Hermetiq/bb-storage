@@ -48,10 +48,8 @@ func NewBlockDeviceFromFile(path string, minimumSizeBytes int, zeroInitialize bo
 		return nil, 0, 0, util.StatusWrapf(err, "Failed to truncate file %#v to %d bytes", path, mappedSize)
 	}
 
-	bd, err := newMemoryMappedBlockDevice(fd, mappedSize)
-	if err != nil {
-		unix.Close(fd)
-		return nil, 0, 0, err
-	}
-	return bd, sectorSizeBytes, int64(mappedSize / sectorSizeBytes), nil
+	return &fileDescriptorBlockDevice{
+		fd:        fd,
+		sizeBytes: int64(mappedSize),
+	}, sectorSizeBytes, int64(mappedSize / sectorSizeBytes), nil
 }

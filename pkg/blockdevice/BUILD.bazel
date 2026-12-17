@@ -5,7 +5,8 @@ go_library(
     srcs = [
         "block_device.go",
         "configuration.go",
-        "memory_mapped_block_device_unix.go",
+        "file_descriptor_block_device_unix.go",
+        "memory_mapped_block_device_freebsd.go",
         "memory_mapped_block_device_windows.go",
         "new_block_device_from_device_disabled.go",
         "new_block_device_from_device_freebsd.go",
@@ -61,7 +62,6 @@ go_test(
     deps = [
         ":blockdevice",
         "//pkg/proto/configuration/blockdevice",
-        "//pkg/testutil",
         "@com_github_stretchr_testify//require",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
