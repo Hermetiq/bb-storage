@@ -1,6 +1,6 @@
 # gazelle:ignore
 
-load("@aspect_bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@rules_img//img:signing.bzl", "signing_config")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
@@ -28,7 +28,7 @@ signing_config(
         "--tlog-upload=true",
         "--timestamp-server-url=https://timestamp.sigstore.dev/api/v1/timestamp",
     ],
-    tool = "@rules_img_signer_cosign",
+    tags = ["manual"],
     targets = [
         # The image index and each platform image ("--recursive").
         "roots",
@@ -36,7 +36,7 @@ signing_config(
         # An in-toto attestation of each SBOM about its image.
         "sbom_attestations",
     ],
-    tags = ["manual"],
+    tool = "@rules_img_signer_cosign",
 )
 
 sh_binary(

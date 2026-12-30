@@ -127,7 +127,7 @@ func TestOIDCAuthenticator(t *testing.T) {
 				"Content-Type": []string{"text/html; charset=utf-8"},
 				"Location":     []string{"https://login.com/authorize?client_id=MyClientID&code_challenge=ya15shOa2KSrjk6mdtC4_bsdTT9FqvT1Om78-bkACOk&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmyserver.com%2Fcallback&response_type=code&scope=openid+email&state=deZdwSwONRaKvcfHOaTQ4A"},
 				"Set-Cookie":   []string{"CookieName=W9GbOSKiQqu9n_US; Path=/; HttpOnly; Secure; SameSite=Lax"},
-			}, w.HeaderMap)
+			}, w.Result().Header)
 		})
 
 		t.Run("RegularPageRequestWithoutCookie", func(t *testing.T) {
@@ -171,7 +171,7 @@ func TestOIDCAuthenticator(t *testing.T) {
 				"Content-Type": []string{"text/html; charset=utf-8"},
 				"Location":     []string{"https://login.com/authorize?client_id=MyClientID&code_challenge=ya15shOa2KSrjk6mdtC4_bsdTT9FqvT1Om78-bkACOk&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmyserver.com%2Fcallback&response_type=code&scope=openid+email&state=deZdwSwONRaKvcfHOaTQ4A"},
 				"Set-Cookie":   []string{"CookieName=W9GbOSKiQqu9n_US; Path=/; HttpOnly; Secure; SameSite=Lax"},
-			}, w.HeaderMap)
+			}, w.Result().Header)
 		})
 
 		t.Run("RegularXhrRequestWithoutCookie", func(t *testing.T) {
@@ -246,7 +246,7 @@ func TestOIDCAuthenticator(t *testing.T) {
 				"Content-Type": []string{"text/html; charset=utf-8"},
 				"Location":     []string{"https://login.com/authorize?client_id=MyClientID&code_challenge=ya15shOa2KSrjk6mdtC4_bsdTT9FqvT1Om78-bkACOk&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmyserver.com%2Fcallback&response_type=code&scope=openid+email&state=JdjAtlfx8T6veAFAPKlL3w"},
 				"Set-Cookie":   []string{"CookieName=oW0f8kXFDrvmDiwv; Path=/; HttpOnly; Secure; SameSite=Lax"},
-			}, w.HeaderMap)
+			}, w.Result().Header)
 		})
 
 		t.Run("RegularRequestExpiredAccessTokenWithRefreshTokenWithExpiresIn", func(t *testing.T) {
@@ -349,7 +349,7 @@ func TestOIDCAuthenticator(t *testing.T) {
 
 			require.Equal(t, http.Header{
 				"Set-Cookie": []string{"CookieName=z8xDvfTz6dcZKSOD; Path=/; HttpOnly; Secure; SameSite=Lax"},
-			}, w.HeaderMap)
+			}, w.Result().Header)
 		})
 
 		t.Run("RegularRequestExpiredAccessTokenWithRefreshTokenWithoutExpiresIn", func(t *testing.T) {
@@ -451,7 +451,7 @@ func TestOIDCAuthenticator(t *testing.T) {
 
 			require.Equal(t, http.Header{
 				"Set-Cookie": []string{"CookieName=qeOfxfw5kc1m0buV; Path=/; HttpOnly; Secure; SameSite=Lax"},
-			}, w.HeaderMap)
+			}, w.Result().Header)
 		})
 
 		t.Run("RegularRequestExpiredAccessTokenWithRefreshTokenTransientFailure", func(t *testing.T) {
@@ -1244,7 +1244,7 @@ func TestOIDCAuthenticator(t *testing.T) {
 
 			require.Equal(t, http.Header{
 				"Set-Cookie": []string{"CookieName=z8xDvfTz6dcZKSOD; Path=/; HttpOnly; Secure; SameSite=Lax"},
-			}, w.HeaderMap)
+			}, w.Result().Header)
 		})
 	})
 }

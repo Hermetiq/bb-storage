@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 
 	"github.com/buildbarn/bb-storage/pkg/program"
-	configuration "github.com/buildbarn/bb-storage/pkg/proto/configuration/grpc"
 	grpcpb "github.com/buildbarn/bb-storage/pkg/proto/configuration/grpc"
 	"github.com/buildbarn/bb-storage/pkg/util"
-	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
+	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -24,14 +25,15 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 )
 
-func init() {
-	// Add Prometheus timing metrics.
-	grpc_prometheus.EnableHandlingTimeHistogram(
-		grpc_prometheus.WithHistogramBuckets(
-			util.DecimalExponentialBuckets(-3, 6, 2),
+var grpcServerMetrics = sync.OnceValue(func() *grpc_prometheus.ServerMetrics {
+	metrics := grpc_prometheus.NewServerMetrics(
+		grpc_prometheus.WithServerHandlingTimeHistogram(
+			grpc_prometheus.WithHistogramBuckets(util.DecimalExponentialBuckets(-3, 6, 2)),
 		),
 	)
-}
+	prometheus.MustRegister(metrics)
+	return metrics
+})
 
 type serverRelayConfigWithGrpcClient struct {
 	// config is never nil.
@@ -44,7 +46,7 @@ type serverRelayConfigWithGrpcClient struct {
 // based on a configuration stored in a list of Protobuf messages. It
 // then lets all of these gRPC servers listen on the network addresses
 // of UNIX socket paths provided.
-func NewServersFromConfigurationAndServe(configurations []*configuration.ServerConfiguration, registrationFunc func(grpc.ServiceRegistrar), group program.Group, grpcClientFactory ClientFactory) error {
+func NewServersFromConfigurationAndServe(configurations []*grpcpb.ServerConfiguration, registrationFunc func(grpc.ServiceRegistrar), group program.Group, grpcClientFactory ClientFactory) error {
 	for _, configuration := range configurations {
 		// Create an authenticator for requests.
 		authenticator, needsPeerTransportCredentials, requestTLSClientCertificate, err := NewAuthenticatorFromConfiguration(configuration.AuthenticationPolicy, group, grpcClientFactory)
@@ -53,12 +55,13 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 		}
 
 		// Default server options.
+		serverMetrics := grpcServerMetrics()
 		unaryInterceptors := []grpc.UnaryServerInterceptor{
-			grpc_prometheus.UnaryServerInterceptor,
+			serverMetrics.UnaryServerInterceptor(),
 			RequestMetadataTracingUnaryInterceptor,
 		}
 		streamInterceptors := []grpc.StreamServerInterceptor{
-			grpc_prometheus.StreamServerInterceptor,
+			serverMetrics.StreamServerInterceptor(),
 			RequestMetadataTracingStreamInterceptor,
 		}
 
@@ -198,7 +201,7 @@ func NewServersFromConfigurationAndServe(configurations []*configuration.ServerC
 		registrationFunc(s)
 
 		// Enable default services.
-		grpc_prometheus.Register(s)
+		serverMetrics.InitializeMetrics(s)
 		if err := registerReflectionServer(context.Background(), s, relayConfigWithGrpcClients); err != nil {
 			return util.StatusWrap(err, "Failed to create reflection service")
 		}
