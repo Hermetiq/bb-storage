@@ -39,7 +39,7 @@ const MinimumConnectTimeout = 20 * time.Second
 func BaseClientDialer(ctx context.Context, target string, opts ...grpc.DialOption) (grpc.ClientConnInterface, error) {
 	backoffConfiguration := backoff.DefaultConfig
 	backoffConfiguration.MaxDelay = MaximumReconnectBackoff
-	return grpc.DialContext(
+	return grpc.DialContext( //nolint:staticcheck // SA1019: grpc.NewClient changes default resolver from passthrough to dns and drops ctx.
 		ctx,
 		target,
 		append(

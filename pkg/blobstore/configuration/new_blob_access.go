@@ -247,8 +247,12 @@ func (nc *simpleNestedBlobAccessCreator[T]) newNestedBlobAccessBare(configuratio
 		if err != nil {
 			return BlobAccessInfo[T]{}, "", err
 		}
+		readBalancer, err := NewReadBalancerFromConfiguration(backend.Mirrored.ReadBalancingStrategy)
+		if err != nil {
+			return BlobAccessInfo[T]{}, "", util.StatusWrap(err, "Failed to create read balancer")
+		}
 		return BlobAccessInfo[T]{
-			BlobAccess:      mirrored.NewMirroredBlobAccess(backendA.BlobAccess, backendB.BlobAccess, replicatorAToB, replicatorBToA),
+			BlobAccess:      mirrored.NewMirroredBlobAccess(backendA.BlobAccess, backendB.BlobAccess, replicatorAToB, replicatorBToA, readBalancer, clock.SystemClock, storageTypeName),
 			DigestKeyFormat: backendA.DigestKeyFormat.Combine(backendB.DigestKeyFormat),
 		}, "mirrored", nil
 	case *pb.BlobAccessConfiguration_Local:
@@ -416,7 +420,7 @@ func (nc *simpleNestedBlobAccessCreator[T]) newNestedBlobAccessBare(configuratio
 					h ^= uint64(c)
 					h *= 1099511628211
 				}
-				attempt := k.Attempt
+				attempt := uint32(k.Attempt)
 				for i := 0; i < 4; i++ {
 					h ^= uint64(attempt & 0xff)
 					h *= 1099511628211
@@ -449,6 +453,13 @@ func (nc *simpleNestedBlobAccessCreator[T]) newNestedBlobAccessBare(configuratio
 		capabilitiesProvider := creator.GetDefaultCapabilitiesProvider()
 		chunkingParameters := backend.Local.GetChunkingParameters()
 		if chunkingParameters != nil {
+			if storageTypeName == "cs" {
+				capabilitiesProvider = capabilities.NewStaticProvider(&remoteexecution.ServerCapabilities{
+					CacheCapabilities: &remoteexecution.CacheCapabilities{
+						DigestFunctions: digest.SupportedDigestFunctions,
+					},
+				})
+			}
 			if chunkingParameters.MinChunkSizeBytes < 64 {
 				return BlobAccessInfo[T]{}, "", status.Errorf(codes.InvalidArgument, "Chunking parameters must have a minimum chunk size of at least 64 bytes, got %d", chunkingParameters.MinChunkSizeBytes)
 			}
@@ -804,7 +815,7 @@ func NewCASFromConfiguration(terminationGroup program.Group, configuration *pb.C
 		cdcParametersFetcher = capabilities.NewCachingCDCParametersFetcher(cdcParametersFetcher, clock.SystemClock, cache)
 	}
 
-	var chunkBytesReader reader.Reader[[]byte] = cas.NewChunkBytesReader(chunkStorage)
+	chunkBytesReader := cas.NewChunkBytesReader(chunkStorage)
 	if chunkCacheConfiguration := configuration.GetChunkCache(); chunkCacheConfiguration != nil {
 		cache, err := lossymap.NewSimpleMapFromConfiguration[digest.Digest, []byte](
 			chunkCacheConfiguration,
@@ -825,7 +836,7 @@ func NewCASFromConfiguration(terminationGroup program.Group, configuration *pb.C
 		return ContentAddressableStorageInfo{}, util.StatusWrap(err, "Failed to create Chunk Mapping Storage")
 	}
 	chunkMappingStorage := chunkMappingStorageInfo.BlobAccess
-	var chunkMappingFetcher chunk.MappingFetcher = blobstore.NewBlobAccessMappingFetcher(chunkMappingStorage)
+	chunkMappingFetcher := blobstore.NewBlobAccessMappingFetcher(chunkMappingStorage)
 	if configuration.GetChunkMappingCache() != nil {
 		cache, err := lossymap.NewSimpleMapFromConfiguration[digest.Digest, chunk.Mapping](
 			configuration.ChunkMappingCache,
