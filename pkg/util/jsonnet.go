@@ -39,7 +39,10 @@ func UnmarshalConfigurationFromFile(path string, configuration proto.Message) er
 		vm.ExtVar(parts[0], parts[1])
 	}
 
-	jsonnetOutput, err := vm.EvaluateAnonymousSnippet(path, string(jsonnetInput))
+	// EvaluateAnonymousSnippet() can't be used here, as it resolves
+	// imports relative to the working directory instead of the directory
+	// that contains the configuration file.
+	jsonnetOutput, err := vm.EvaluateSnippet(path, string(jsonnetInput)) //nolint:staticcheck
 	if err != nil {
 		return StatusWrapf(err, "Failed to evaluate configuration")
 	}
